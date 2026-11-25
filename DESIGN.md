@@ -212,12 +212,12 @@ flowchart TD
 **① 检索阶段**（`ChatService.llmAnswer` → `KbService.search`）
 - **查询改写**（`ragQuery/rewriteQuery`）：当前句 + 上一轮用户问题拼接截 60 字，轻量指代消解，0 额外 LLM 调用。
 - **缓存与超采样**：key=`query|limit`、TTL 30s、KB 变更即失效；候选取 `max(limit×3,10)` 给融合留余量。
-- **双通道**：BM25（n-gram 倒排+同义词）与向量（embedding 8100 → Qdrant cosine）各自成榜；任一容器不可达 30s 熔断降级纯 BM25。
-- **RRF 融合**（`VectorIndex.rrfFuse`，k=60）：每条得分 = Σ `1/(60+名次)`，只看名次不看原始分，天然解决 BM25 与 cosine 量纲不可比；取 Top3。
-- **直答分叉**（`faqAnswer`，在进 LLM 之前）：Top1 BM25≥1.0 或 cosine≥0.65 → 直接返回 FAQ 原文，整条 LLM 链路不走。个人数据问题达不到阈值 → 继续。
+- **双通道**：BM25（中文单字/bigram 内存索引 + 同义词扩展）与向量（embedding 8100 → Qdrant cosine）各自成榜；向量关闭、无结果或不可达时走纯 BM25，失败熔断 30s。
+- **RRF 融合**（`VectorIndex.rrfFuse`，k=60）：每条得分 = Σ `1/(60+零基名次+1)`，只看名次不看原始分，天然解决 BM25 与 cosine 量纲不可比；取 Top3。
+- **结果消费分两条路径**：订阅路径把 Top3 的完整问答注入 system prompt 后**仍然调用 LLM**，阈值不用于提前跳过 LLM；只有未订阅、日预算耗尽、LLM 失败/熔断时才进入 `faqAnswer`，按 Top1 的 BM25≥1.0 **或** cosine≥0.65 直答原文。完整检索机制见 §3.3。
 
 **② Prompt 组装**（`systemPrompt` + `appendHistoryWithBudget`）
-- **System**：角色 + 8 条硬规则 + **KB Top3 全文注入**（带 kbId、要求引用）——检索结果直接进 system，模型无法选择不查知识库。
+- **System**：角色 + 8 条硬规则 + **KB Top3 完整 Q/A 注入**（当前 prompt 不含 kbId，也没有强制模型输出引用标记）——检索结果直接进 system，模型无法选择不查知识库；refs 由服务端单独保存。
 - **历史治理**：跳过本轮已入库首条 USER（当前句末尾单独 append，防重复）；6000 字符预算从近到远放置；被挤出的更早轮次走 `summarizeOlder` 本地压缩（每条取首句≤50 字、总≤600 字，「【更早对话摘要（自动压缩）】」前缀，零 LLM 成本）；上轮工具轨迹以「【上轮工具查询记录】」注回（模型知道已查过什么，不重复调用）；历史图片不重传只留文字标记。
 - **分级 maxTokens**：按意图分类，投诉/其他→`maxTokensReport`(2048)，普通查询→`maxTokensQuery`(512)。
 
@@ -237,7 +237,7 @@ flowchart TD
 
 **⑤ 最终答案收尾**（拿到无 tool_calls 的正文后五道加工）
 1. `deriveIntent` 意图标签落库（供统计与工单预填）；
-2. `recordCited` 解析回答引用的 kbId，FAQ cited_count+1（引用解决率口径）；
+2. `recordCited` 将本轮注入的 Top3 按 kbId 去重后累计 cited_count（当前并非解析模型正文引用）；refs 同样保存全部注入 kbId；
 3. `maskOutput` 输出侧 PII 二次打码（工具结果进 prompt 前已脱敏，此为防模型从历史复述敏感串的第二道）；
 4. `finish_reason=length` 追加截断标注；
 5. 组装 BOT 消息（正文+refs+trace≤400 字/条+附件）**先落库**，再 SSE `message`→`done` 推送（多实例经 RocketMQ 广播），前端把打字机临时文本替换为正式气泡。
@@ -301,14 +301,225 @@ flowchart TD
 
 ### 3.3 知识库 RAG（BM25 + 向量混合检索）
 
-2026-11-18 用户拍板引入向量库：**Qdrant 单容器**（共享栈 claim-shared，6333）+ **本地 ONNX Embedding 容器**（cs-embedding，8100）。BM25 仍是零依赖底座，向量是旁路增强。
-- **检索**：中文按字/词 n-gram 倒排 + BM25 打分（纯 Java 实现，进程内索引，KB 变更即重建）+ **12 组同义词扩展**（查询侧扩词，词频取 max）；取 Top3 片段注入 system prompt，**30s TTL 缓存**（`cs.kb.cache-ttl-ms`，变更即失效）。
-- **向量通道**：embedding 模型 bge-small-zh-v1.5 int8（512 维，CLS pooling + L2 归一化，模型烘进镜像，双 cs 实例共享）；Qdrant collection `cs_kb`（Cosine），point id = kbId 的 name-based UUID；KB 增删改同步向量（禁用即移除），启动时点数≠启用条目数自动后台补建。
-- **融合与直答**：BM25/向量各取 max(limit×3,10)，**RRF 融合**（k=60，`cs.vector.rrf-k`）；FAQ 直答双阈值：BM25≥directThreshold(1.0) **或** cosine≥vectorDirectThreshold(0.65)。0.65 为 int8 模型实测校准值（同问 0.96、同主题改写 0.66~0.81、跨主题≤0.50，安全边际 0.15）；BGE 官方查询指令前缀实测反而降分，弃用。
-- **降级**：任一容器不可达→纯 BM25（旧路），失败熔断 30s（downUntil）+ WARN；status 探针 10s 缓存；`CS_VECTOR_ENABLED=false` 整体关闭。管理台向量状态卡片 + 一键重建（`POST /api/admin/kb/reindex`，失败报业务错不崩）。
-- **查询改写**：当前句 + 上一轮用户问题做轻量指代消解（0 次额外 LLM 调用）。
-- **知识运营闭环（v1.2.0）**：每次改写前旧版快照入 `cs_kb_revision`，支持版本列表与一键回滚；差评/降级会话自动入**坏例队列**（原因+问答摘要+引用条目）；**引用解决率**（cited_count / cited_resolved_count）度量每条 FAQ 的实际解决效果。
-- KB 条目含：question / answer / category（计价/支付/退款/提现/账号/投诉…）/ keywords / enabled。管理端可增删改，种子数据从两系统 README 的业务规则提炼；**K31 按用户拍板永久保留**作版本化演示数据。
+2026-11-18 用户拍板引入向量库：**Qdrant 单容器**（共享栈 claim-shared，6333）+ **本地 ONNX Embedding 容器**（cs-embedding，8100）。BM25 仍是零依赖底座，向量是旁路增强。检索对象是**整条 FAQ**，不是文档切片；每条结果保留 `entry + BM25 score + cosine score`，分别供融合、Prompt 注入和直答阈值使用。
+
+#### 3.3.1 索引构建与变更同步
+
+**启动时**：
+
+1. `KbService.init()` 调 `rebuildIndex()`；
+2. 从 `cs_kb` 读取全部 `enabled=TRUE` 条目；
+3. BM25 文档文本 = `question + question + keywords + answer`，问题重复一次以提升问题词权重；
+4. `Bm25Index.rebuild()` 生成新的 `Snapshot` 后原子替换 `volatile snapshot`，查询读取时无锁，且只会看到完整旧快照或完整新快照；
+5. `VectorIndex.autoBackfill()` 后台比较 Qdrant 点数与启用条目数，不一致时按 32 条一批全量重建。
+
+**FAQ 增删改/回滚时**（`KbService` 的写方法均 `synchronized`）：
+
+```text
+校验/版本快照 → 写 cs_kb → 重建本实例 BM25 + 清缓存 → 增量同步 Qdrant
+```
+
+- 新增、修改、回滚：`vector.syncEntry(saved)`；禁用条目直接 `removeEntry()`；
+- 删除：删除数据库行后重建 BM25，并删除对应 Qdrant point；
+- 向量同步是旁路：失败只记 WARN 并熔断 30s，不回滚已经完成的数据库与 BM25 操作；
+- 修改前旧版进入 `cs_kb_revision`；回滚前先把当前版存为新快照，因此回滚本身也可再回滚；
+- **K31 按用户拍板永久保留**，作为版本化演示条目，不自动删除。
+
+> 当前 BM25 快照和搜索缓存均在**单个 JVM 内**。一个实例修改 FAQ 后，另一个已运行实例不会即时收到重建通知；其缓存最多残留至 TTL 到期，BM25 快照则需该实例重启或再次触发重建。当前没有分布式索引同步机制。
+
+#### 3.3.2 一次搜索的完整链路
+
+```text
+用户当前句 content
+  ├─ 订阅 LLM 路径：ragQuery(content) = content + 上一轮 USER 问题截断 60 字
+  └─ FAQ 直答/降级路径：直接使用 content，不做改写
+        ↓
+KbService.search(query, limit=3)
+        ↓
+查缓存 key=query|limit；未过期直接返回
+        ↓
+fetch = max(limit×3, 10) = 10
+        ├─ BM25：查询分词 → 同义词扩展 → 逐 FAQ 打分 → Top 10
+        └─ 向量：query embedding → Qdrant Cosine Top 10
+        ↓
+向量榜为空？──是→纯 BM25 Top 3
+        │否
+        ↓
+RRF(k=60) 按双榜名次融合 → Top 3 kbId
+        ↓
+回查 cs_kb，过滤不存在或已禁用条目，保留两路原始分
+        ↓
+写缓存（TTL 30s，容量上限 512）
+        ↓
+返回 List<Hit>
+```
+
+**查询改写**（`ChatService.ragQuery/rewriteQuery`）：
+
+- 查最近 6 条对话，找上一条内容不同于当前句的 USER 消息；
+- 返回 `当前句 + " " + abbreviate(上一轮问题, 60)`；
+- 作用是让“那单多少钱”“怎么退”等指代句额外携带上一轮主题；
+- 不调用 LLM，不做向量化，也不是完整语义改写；
+- `faqAnswer` 使用原始 `content` 再次检索，**不复用** LLM 路径基于改写query的结果。
+
+#### 3.3.3 BM25 通道：字面相关度排序
+
+实现：`cs-kb/src/main/java/com/qoder/cs/kb/Bm25Index.java`。核心参数 `K1=1.5`、`B=0.75`。
+
+**第一步：分词**（查询和 FAQ 文档使用同一规则）
+
+- 全量转小写；
+- ASCII 字母数字用 `[a-z0-9]+` 提取，`O12` 保留为 `o12`；
+- 连续汉字拆成**单字 + 相邻二元组（bigram）**：`打车退款` → `打/车/退/款/打车/车退/退款`；
+- 空格、标点、英文字符会切断连续汉字段；
+- 用 `Map<term, tf>` 统计词频；不引入 Jieba，不做语义分词，也没有停用词表。
+
+**第二步：查询同义词扩展**
+
+`classpath:/synonyms.txt` 配置 12 组高频口语变体，例如：
+
+```text
+打车/叫车/约车/用车/乘车/的士
+退款/退钱/退回
+支付/付款/扣款/买单
+发票/开票/报销凭证
+```
+
+查询包含组内任一词时，把组内其余词也分词并入 `qtf`；已有词频与新词频取 `max`，不重复累加。扩展只发生在**查询侧**，不修改 FAQ 文档，也不保证跨语义正确归并。
+
+**第三步：逐文档计算 BM25**
+
+对查询词 `t` 与 FAQ 文档 `d`：
+
+```text
+idf(t) = ln(1 + (N - df(t) + 0.5) / (df(t) + 0.5))
+norm(t,d) = tf(t,d) × (K1 + 1)
+            / (tf(t,d) + K1 × (1 - B + B × len(d) / avgLen))
+score(d) = Σ idf(t) × norm(t,d)
+```
+
+- `N`：启用 FAQ 数；`df(t)`：包含词 `t` 的 FAQ 数；
+- `tf(t,d)`：词在文档中的出现次数；`len(d)`：文档全部词频之和；
+- 稀有词 IDF 更高；词频增加会饱和，不能靠堆关键词无限加分；
+- 长文档受长度归一化抑制；
+- 只累加查询与文档都命中的词，`score>0` 才进入结果，按分数降序取 Top `fetch`。
+
+> **实现边界**：类注释称“倒排索引”，但当前 `Snapshot` 实际保存文档列表、每篇 `tf` 和全局 `df`，查询时逐篇扫描，并未构建 `term → posting list`。因此当前复杂度约为 `O(Faq数 × 查询词数)`，适合当前百级 FAQ；条目规模显著增长时应升级为真正的倒排表或专用检索服务。
+
+#### 3.3.4 向量通道：语义相似度召回
+
+实现：`cs-kb/src/main/java/com/qoder/cs/kb/vector/VectorIndex.java` + `deploy/embedding/server.py`。
+
+**索引文本与向量化**：
+
+1. 每条启用 FAQ 的输入 = `question + "\n" + keywords + "\n" + answer前400字`；
+2. 文本送入本地 embedding 容器 `POST /embed`；
+3. 模型为 **bge-small-zh-v1.5 int8、512 维**，BGE tokenizer 最长 512 token；
+4. ONNX 输出取 **CLS pooling**，再做 **L2 归一化**；
+5. Qdrant collection 为 `cs_kb`，距离度量为 **Cosine**；
+6. point id = `UUID.nameUUIDFromBytes(kbId)`，同一 kbId 更新时保持稳定；payload 保存 `kbId/question/category`。
+
+**查询时**：
+
+1. 若向量关闭或处于 30s 熔断期，直接返回空榜；
+2. 调 `POST http://127.0.0.1:8100/embed` 将查询文本转成 512 维向量；
+3. 确保 collection 存在（不存在则按向量维度创建）；
+4. 调 Qdrant `POST /collections/cs_kb/points/search`，`limit=fetch`，只取 payload、不返回向量本体；
+5. 得到按 cosine 降序的 `VectorHit(kbId, score)`。
+
+向量通道不依赖 LLM，也不会把用户订单、钱包等个人数据写入 Qdrant；索引内容仅来自运营 FAQ。
+
+#### 3.3.5 RRF 融合：只比较名次，不比较原始分
+
+实现：`VectorIndex.rrfFuse(a, b, k, limit)`。BM25 分与 cosine 分量纲不同，不能直接相加；RRF 使用零基名次 `rank=0,1,2...`：
+
+```text
+rrf(kbId) = Σ 1 / (k + rank + 1)
+```
+
+默认 `k=60`。每条 FAQ 分别取两榜名次计算，单榜命中也得一份分，双榜靠前得到两份分。示例：
+
+| FAQ | BM25 名次 | 向量名次 | RRF 分 |
+|---|---:|---:|---:|
+| A | 1 | 3 | `1/61 + 1/63` |
+| B | 2 | 1 | `1/62 + 1/61` |
+| C | 4 | 未上榜 | `1/64` |
+| D | 未上榜 | 2 | `1/62` |
+
+融合后按 RRF 分降序取 Top `limit`，再回查数据库并过滤禁用条目。**RRF 分不覆盖两路原始分**：`Hit.score` 仍是 BM25 分，`Hit.vectorScore` 仍是 cosine，供 FAQ 直答阈值分别判断。
+
+#### 3.3.6 缓存、降级与运维探针
+
+| 机制 | 当前实现 |
+|---|---|
+| 搜索缓存 | `ConcurrentHashMap<query\|limit, CachedHits>`；默认 TTL **30s**，`CS_KB_CACHE_TTL_MS=0` 关闭 |
+| 缓存容量 | 最多 **512** 个 key；达到上限时清空整张缓存，再写入当前结果 |
+| 失效时机 | BM25 重建、向量全量重建时清空；无分布式失效广播 |
+| 向量降级 | 关闭、无结果、超时或任一异常均返回空榜，`KbService` 据此退回纯 BM25 |
+| 失败熔断 | 向量失败后 `downUntil=now+30s`，期间同步/删除也跳过，避免持续打不可用容器 |
+| HTTP 超时 | 单次向量/Qdrant 请求 **3s**，HttpClient 建连超时 **2s** |
+| 状态探针 | embedding `/health` + Qdrant collection；结果缓存 **10s**，展示 enabled/embeddingUp/qdrantUp/indexed/model/dim |
+| 全量重建 | 管理台 `POST /api/admin/kb/reindex`；启用条目按 32 条一批 embedding 后 upsert，失败返回业务冲突，BM25 主链路不受影响 |
+
+**一致性边界**：数据库、BM25、Qdrant 是三次独立操作，没有跨存储事务。正常路径依次更新；向量失败时允许数据库和 BM25 先成功，再由自动补建或管理台重建修复向量旁路。
+
+#### 3.3.7 检索结果如何变成回答
+
+**A. 订阅用户（正常 LLM 路径）**
+
+1. `ChatService.llmAnswer` 用改写后的 query 调 `kb.search(..., ragTopK=3)`；
+2. Top3 **完整 Q/A** 写入 system prompt 的“知识库参考”，不是只给 kbId；
+3. 无论分数多高，都继续调用 LLM；实时订单/钱包仍须通过只读工具查询；
+4. 工具结果与 FAQ 冲突时，system 规则要求以工具实时结果为准；
+5. 回答的 `kb_refs` 保存全部注入 kbId；`recordCited(hits)` 按 kbId 去重后累计 `cited_count`。
+
+> 当前 refs/cited 表示“本轮提供给模型的知识”，**不是模型正文实际引用了哪些条目**。若要计算严格引用率，需要模型输出可校验的引用标记或单独引用判定，当前未实现。
+
+**B. FAQ 直答/降级路径**
+
+触发场景：未订阅、租户日 token 预算耗尽、LLM 调用失败或熔断。使用原始 `content` 重新检索 Top3：
+
+```text
+Top1 存在 且（BM25 ≥ 1.0 或 cosine ≥ 0.65）
+  → 返回 Top1 原文，refs=该 kbId，hit_count+1，cited_count+1
+否则
+  → 返回未匹配说明 + 按 hit_count 降序的热门问题 Top3
+```
+
+- 默认阈值：`cs.kb.direct-threshold=1.0`、`cs.kb.vector-direct-threshold=0.65`；
+- 0.65 为 int8 模型实测校准值：同问约 0.96、同主题改写 0.66~0.81、跨主题 ≤0.50；BGE 官方查询指令前缀实测降分，因此未使用；
+- LLM/预算降级时在答案前加说明前缀，避免用户误以为正常模型回答；
+- 纯 BM25 降级时 `vectorScore=0`，不会再误触发向量直答阈值。
+
+**C. 引用解决率（近似口径）**
+
+- `citationStats()` 按 kbId 从 BOT 消息的 `kb_refs` 反查满 **7 天**观察期的引用消息；
+- “已解决”近似定义：该轮后 7 天无工单，且会话无 ≤2 分差评；
+- 展示 `rate = resolved / matured`；`matured=0` 时返回 `null`，不伪造 0%；
+- 这是运营观测指标，不参与检索排序；热门问题仍只按 `hit_count` 排序。
+
+#### 3.3.8 配置速查与当前边界
+
+| 配置 | 默认值 | 作用 |
+|---|---:|---|
+| `cs.kb.rag-top-k` | 3 | 注入/返回的 FAQ 数 |
+| `cs.kb.cache-ttl-ms` | 30000 | 搜索缓存 TTL |
+| `cs.kb.direct-threshold` | 1.0 | FAQ 直答 BM25 阈值 |
+| `cs.kb.vector-direct-threshold` | 0.65 | FAQ 直答 cosine 阈值 |
+| `cs.vector.enabled` | true | 向量通道总开关 |
+| `cs.vector.qdrant-url` | `http://127.0.0.1:6333` | Qdrant 地址 |
+| `cs.vector.embedding-url` | `http://127.0.0.1:8100` | 本地 ONNX embedding 地址 |
+| `cs.vector.collection` | `cs_kb` | Qdrant collection |
+| `cs.vector.rrf-k` | 60 | RRF 名次平滑参数 |
+| `cs.vector.timeout-ms` | 3000 | 单次向量请求超时 |
+
+当前边界：
+
+1. **FAQ 级检索**：没有文档切分、父子块或 rerank 精排；
+2. **本地 BM25 扫描**：适合当前规模，尚未实现物理倒排表；
+3. **实例本地索引/缓存**：多实例变更同步与缓存一致性依赖重启或再次重建；
+4. **refs 非严格引用**：统计的是注入知识集合，不是正文实际引用；
+5. **无重排模型**：最终顺序由 BM25/向量候选与 RRF 决定，未引入 cross-encoder。
 
 ### 3.4 工单生命周期
 
