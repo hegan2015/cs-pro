@@ -5,6 +5,7 @@
 # 用法：python3 llm-eval.py [base_url]  默认 http://localhost:8096；管理令牌默认 cs-admin。
 # 前提：cs-pro(8096) + ride-pro(8090) 在跑，P1 有钱包与 O1-O3 订单。
 # v1.2.0：自动创建独立评测租户并手工开通订阅（避开其他租户当日 token 预算），会话凭证自动携带。
+# v1.3.0：追加 会话记忆/Copilot、追问改写、英文双语检索、低置信质量标注、评测汇总与坏例聚类/FAQ 草稿接口。
 import json
 import re
 import sys
@@ -131,6 +132,42 @@ check("用户端可读取人工回复", any("发送" in (m.get("content") or "")
 api("POST", f"/api/admin/sessions/{s4['id']}/handback", admin=True)
 r = ask(s4["id"], "谢谢")
 check("交还后智能助手恢复", bool(r.get("content")), f"实际: {r}")
+
+# 9. 会话记忆 / 坐席 Copilot（v1.3.0 智能性）
+s5 = new_session("P1")
+ask(s5["id"], "我的订单 O1 状态怎么样？")
+cop = api("GET", f"/api/admin/sessions/{s5['id']}/copilot", admin=True)
+check("Copilot 抽取订单实体 O1", "O1" in ((cop.get("entities") or {}).get("orderIds") or []),
+      f"entities={cop.get('entities')}")
+check("Copilot 返回会话记忆行", bool((cop.get("memory") or {}).get("rows")))
+check("Copilot 返回建议回复", bool(cop.get("suggestedReplies")))
+cop4 = api("GET", f"/api/admin/sessions/{s4['id']}/copilot", admin=True)
+check("Copilot 交接摘要可用", "【转人工交接摘要】" in (cop4.get("handoffSummary") or ""))
+
+# 10. 追问改写 + 英文双语扩展
+r = ask(s5["id"], "打车怎么计价？")
+expect("计价问题命中知识/规则", r, any_of=["起步价", "计价"])
+r = ask(s5["id"], "那退款呢？")
+expect("追问关联上下文回答退款", r, any_of=["退款", "退回", "到账"])
+r = ask(s5["id"], "how long does refund take?")
+expect("英文提问命中退款时效", r, any_of=["退款", "到账", "工作日", "refund"])
+
+# 11. 低置信回复质量标注
+r = ask(s5["id"], "驫龘齾爨是什么？")
+check("低置信回复带质量标注", "LOW_CONFIDENCE" in (r.get("qualityFlags") or ""),
+      f"qualityFlags={r.get('qualityFlags')} content={(r.get('content') or '')[:80]}")
+
+# 12. 运营与评测接口
+ev = api("GET", "/api/admin/eval/summary", admin=True)
+check("评测汇总含质量/降级指标",
+      all(k in ev for k in ["botMessages", "qualityFlags", "llmStatus", "degradedRate", "badcases"]))
+cl = api("GET", "/api/admin/badcases/clusters?limit=20", admin=True)
+check("坏例聚类接口可用", isinstance(cl.get("clusters"), list))
+if cl.get("clusters"):
+    sid = (cl["clusters"][0].get("sessionIds") or [None])[0]
+    if sid:
+        draft = api("GET", f"/api/admin/badcases/{sid}/kb-draft", admin=True)
+        check("FAQ 草稿接口可用", "requiresReview" in draft and "suggestedAction" in draft)
 
 print(f"\n== 结果：{PASS} 通过 / {FAIL} 失败 ==")
 sys.exit(1 if FAIL else 0)

@@ -19,7 +19,7 @@ public class IdGenerator {
 
     private static final Set<String> ALLOWED = Set.of(
             "seq_session", "seq_message", "seq_ticket", "seq_note", "seq_kb",
-            "seq_llm_call", "seq_tenant", "seq_sub_order", "seq_invoice");
+            "seq_llm_call", "seq_tenant", "seq_sub_order", "seq_invoice", "seq_memory");
 
     private static final int DEFAULT_STEP = 100;
 

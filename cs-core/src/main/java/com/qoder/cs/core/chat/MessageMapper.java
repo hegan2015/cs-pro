@@ -9,8 +9,8 @@ import java.util.List;
 public interface MessageMapper {
 
 
-    @Insert("INSERT INTO cs_message(id, session_id, role, content, tool_name, tool_result, kb_refs, ticket_draft, tool_trace, attachments, latency_ms, tokens, created_at) " +
-            "VALUES(#{id}, #{sessionId}, #{role}, #{content}, #{toolName}, #{toolResult}, #{kbRefs}, #{ticketDraft}, #{toolTrace}, #{attachments}, #{latencyMs}, #{tokens}, #{createdAt})")
+    @Insert("INSERT INTO cs_message(id, session_id, role, content, tool_name, tool_result, kb_refs, ticket_draft, tool_trace, attachments, quality_flags, latency_ms, tokens, created_at) " +
+            "VALUES(#{id}, #{sessionId}, #{role}, #{content}, #{toolName}, #{toolResult}, #{kbRefs}, #{ticketDraft}, #{toolTrace}, #{attachments}, #{qualityFlags}, #{latencyMs}, #{tokens}, #{createdAt})")
     int insert(MessageDTO message);
 
     @Select("SELECT * FROM cs_message WHERE id = #{id}")
@@ -38,4 +38,13 @@ public interface MessageMapper {
 
     @Select("SELECT COUNT(*) FROM cs_message WHERE created_at >= #{from} AND created_at < #{to}")
     long countBetween(@Param("from") long from, @Param("to") long to);
+
+    @Select("SELECT COUNT(*) FROM cs_message WHERE role = 'BOT'")
+    long countBot();
+
+    @Select("SELECT COUNT(*) FROM cs_message WHERE role = 'BOT' AND quality_flags LIKE CONCAT('%', #{flag}, '%')")
+    long countBotByQualityFlag(@Param("flag") String flag);
+
+    @Select("SELECT * FROM cs_message WHERE session_id = #{sessionId} AND quality_flags IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT #{limit}")
+    List<MessageDTO> flaggedBots(@Param("sessionId") String sessionId, @Param("limit") int limit);
 }

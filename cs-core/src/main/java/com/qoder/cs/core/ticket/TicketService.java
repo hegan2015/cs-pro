@@ -2,6 +2,7 @@ package com.qoder.cs.core.ticket;
 
 import com.qoder.cs.common.exception.BizException;
 import com.qoder.cs.core.chat.SessionMapper;
+import com.qoder.cs.core.proactive.ProactiveService;
 import com.qoder.cs.facade.dto.SessionDTO;
 import com.qoder.cs.facade.dto.TicketDTO;
 import com.qoder.cs.facade.dto.TicketNoteDTO;
@@ -34,6 +35,7 @@ public class TicketService {
     private final com.qoder.cs.common.id.IdGenerator ids;
     private final TicketNoteMapper noteMapper;
     private final SessionMapper sessionMapper;
+    private final ProactiveService proactive;
 
     public TicketDTO create(TicketCreateRequest req, String userId, String source) {
         if (req.getRequestId() == null || req.getRequestId().isBlank()) {
@@ -131,7 +133,9 @@ public class TicketService {
             throw BizException.param("assignee 必填");
         }
         cas(id, "OPEN", "PROCESSING", assignee.trim(), null);
-        return get(id);
+        TicketDTO t = get(id);
+        proactive.notifyTicketUpdate(t, "PROCESSING", null);
+        return t;
     }
 
     public TicketDTO resolve(String id, String solution) {
@@ -139,12 +143,16 @@ public class TicketService {
             throw BizException.param("solution 必填");
         }
         cas(id, "PROCESSING", "RESOLVED", null, solution.trim());
-        return get(id);
+        TicketDTO t = get(id);
+        proactive.notifyTicketUpdate(t, "RESOLVED", solution.trim());
+        return t;
     }
 
     public TicketDTO close(String id) {
         cas(id, "RESOLVED", "CLOSED", null, null);
-        return get(id);
+        TicketDTO t = get(id);
+        proactive.notifyTicketUpdate(t, "CLOSED", null);
+        return t;
     }
 
     public TicketDTO cancel(String id, String userId) {

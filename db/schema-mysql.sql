@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS cs_sequence (
 
 INSERT INTO cs_sequence(name, next_val) VALUES
     ('session', 0), ('message', 0), ('ticket', 0), ('note', 0),
-    ('kb', 0), ('llm_call', 0), ('tenant', 0), ('sub_order', 0), ('invoice', 0)
+    ('kb', 0), ('llm_call', 0), ('tenant', 0), ('sub_order', 0), ('invoice', 0), ('memory', 0)
 ON DUPLICATE KEY UPDATE name = name;
 
 CREATE TABLE IF NOT EXISTS cs_session (
@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS cs_message (
     ticket_draft LONGTEXT,
     tool_trace   LONGTEXT,
     attachments  VARCHAR(1024),
+    quality_flags VARCHAR(128),
     latency_ms   BIGINT,
     tokens       BIGINT,
     created_at   BIGINT      NOT NULL,
@@ -259,3 +260,21 @@ CREATE TABLE IF NOT EXISTS cs_task_lock (
 --   ALTER TABLE cs_llm_call ADD INDEX idx_llm_call_session_status (session_id, status, created_at);
 --   ALTER TABLE cs_session  ADD INDEX idx_session_tenant_status_created (tenant_code, status, created_at);
 --   ALTER TABLE cs_message  ADD INDEX idx_message_created (created_at);
+
+-- 智能性提升：会话记忆/实体卡/跨会话画像 + 回复质量标注
+CREATE TABLE IF NOT EXISTS cs_session_memory (
+    id          VARCHAR(32) PRIMARY KEY,
+    scope_key   VARCHAR(96) NOT NULL,
+    user_id     VARCHAR(32) NOT NULL,
+    tenant_code VARCHAR(32) NOT NULL,
+    kind        VARCHAR(16) NOT NULL,
+    content     LONGTEXT NOT NULL,
+    created_at  BIGINT NOT NULL,
+    updated_at  BIGINT NOT NULL,
+    UNIQUE KEY uk_memory_scope_kind (scope_key, kind),
+    KEY idx_memory_user (user_id, tenant_code, kind)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+-- 存量 MySQL 库须手动执行一次：
+--   ALTER TABLE cs_message ADD COLUMN quality_flags VARCHAR(128) NULL AFTER attachments;
+--   INSERT IGNORE INTO cs_sequence(name, next_val) VALUES ('memory', 0);

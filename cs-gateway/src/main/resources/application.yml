@@ -48,9 +48,22 @@ cs:
     async-max: ${CS_ASYNC_MAX:64}
     async-queue: ${CS_ASYNC_QUEUE:200}
     async-timeout-ms: ${CS_ASYNC_TIMEOUT_MS:120000}
+    # Prompt A/B：命中比例（0-100，会话哈希确定性分流；0=关闭）与 B 组附加提示
+    prompt-ab-percent: ${CS_CHAT_PROMPT_AB_PERCENT:0}
+    prompt-ab-suffix: ${CS_CHAT_PROMPT_AB_SUFFIX:}
+    # 语义缓存 TTL（毫秒，0=关闭）：无工具/无附件/非低置信/无质量告警的问答按规范化问题复用答案与引用
+    answer-cache-ttl-ms: ${CS_CHAT_ANSWER_CACHE_TTL_MS:30000}
   kb:
     # TopK 检索结果缓存 TTL（毫秒，0=关闭）；KB 变更即时失效
     cache-ttl-ms: ${CS_KB_CACHE_TTL_MS:30000}
+    # 本地精排与多查询融合（关闭可一键回到 RRF/BM25 原顺序）
+    rerank-enabled: ${CS_KB_RERANK_ENABLED:true}
+    expand-queries: ${CS_KB_EXPAND_QUERIES:true}
+    # 低于此分视为低置信（不编造，走追问/工单指引）
+    low-confidence-threshold: ${CS_KB_LOW_CONFIDENCE_THRESHOLD:0.32}
+    # 知识库直答阈值：BM25 分 >= 该值直接回答（不走 LLM）；向量分 >= vector-direct-threshold 同效
+    direct-threshold: ${CS_KB_DIRECT_THRESHOLD:1.0}
+    vector-direct-threshold: ${CS_KB_VECTOR_DIRECT_THRESHOLD:0.65}
     # 注入 prompt 的 KB 参考截断与总预算（字符）
     answer-max-chars: ${CS_KB_ANSWER_MAX_CHARS:500}
     prompt-max-chars: ${CS_KB_PROMPT_MAX_CHARS:1500}
@@ -76,6 +89,10 @@ cs:
     interval-ms: ${CS_PROACTIVE_INTERVAL_MS:60000}
     lookback-hours: 24
     max-per-poll: 10
+    # 频控与免打扰：单用户每小时上限；quietStartHour/quietEndHour 负值=关闭
+    max-per-hour-per-user: ${CS_PROACTIVE_MAX_PER_HOUR:30}
+    quiet-start-hour: ${CS_PROACTIVE_QUIET_START:-1}
+    quiet-end-hour: ${CS_PROACTIVE_QUIET_END:-1}
   ride:
     base-url: ${RIDE_BASE_URL:http://127.0.0.1:8090}
   pp:

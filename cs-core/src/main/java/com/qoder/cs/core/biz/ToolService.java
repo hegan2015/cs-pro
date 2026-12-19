@@ -4,17 +4,21 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.qoder.cs.facade.dto.SessionDTO;
+import com.qoder.cs.kb.KbService;
 import com.qoder.cs.llm.LlmModel.ToolSpec;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * LLM 工具注册表：白名单硬编码、全只读（create_ticket 仅产草稿）。
@@ -28,7 +32,22 @@ public class ToolService {
 
     private final RideClient ride;
     private final PaymentProClient pp;
+    private final KbService kb;
     private final ObjectMapper json = new ObjectMapper();
+
+    /** 只读工具短 TTL 缓存：同一轮/相邻追问重复查询免打上游；失败不缓存。 */
+    @Value("${cs.tools.cache-ttl-ms:3000}")
+    private long cacheTtlMs;
+
+    /** 上游瞬时失败（非业务异常）重试次数：默认额外重试 1 次。 */
+    @Value("${cs.tools.retry-times:1}")
+    private int retryTimes;
+
+    private final Map<String, CachedResult> cache = new ConcurrentHashMap<>();
+    private static final int CACHE_MAX = 256;
+
+    private record CachedResult(String value, long at) {
+    }
 
     public List<ToolSpec> specsFor(SessionDTO session) {
         List<ToolSpec> specs = new ArrayList<>();
@@ -64,6 +83,11 @@ public class ToolService {
                             Map.of("accountId", Map.of("type", "string")),
                             "required", List.of("accountId"))));
         }
+        specs.add(spec("search_kb", "检索知识库 FAQ（问题/关键词/答案，支持追问改写与英文扩展）。当知识库参考片段不足以回答规则/流程/时效类问题时调用；返回高分条目与相似度。",
+                Map.of("type", "object", "properties", Map.of(
+                        "query", Map.of("type", "string", "description", "检索问题关键词"),
+                        "topK", Map.of("type", "integer", "description", "返回条数，默认 3，最大 5")),
+                        "required", List.of("query"))));
         specs.add(spec("create_ticket", "当问题无法通过查询与知识库解决、或用户明确要求人工处理时，生成工单草稿（需用户确认后才真正创建）。不要重复调用。",
                 Map.of("type", "object", "properties", Map.of(
                         "category", Map.of("type", "string", "description", "分类：计价/支付/退款/提现/账号/投诉/其他"),
@@ -75,14 +99,46 @@ public class ToolService {
 
     /** 执行工具，返回 JSON 字符串回填 LLM；失败返回 {"error": ...} 而非抛异常（对话不中断）。 */
     public String execute(SessionDTO session, String name, String argumentsJson) {
+        String cacheKey = null;
         try {
             JsonNode args = argumentsJson == null || argumentsJson.isBlank()
                     ? json.createObjectNode() : json.readTree(argumentsJson);
-            JsonNode data = dispatch(session, name, args);
-            return json.writeValueAsString(mask(data));
+            if (!"create_ticket".equals(name) && cacheTtlMs > 0) {
+                cacheKey = session.getUserId() + "|" + name + "|" + args.toString();
+                CachedResult hit = cache.get(cacheKey);
+                if (hit != null && System.currentTimeMillis() - hit.at() < cacheTtlMs) {
+                    return hit.value();
+                }
+            }
+            int attempts = 1 + Math.max(0, retryTimes);
+            Exception last = null;
+            for (int i = 0; i < attempts; i++) {
+                try {
+                    JsonNode data = dispatch(session, name, args);
+                    String out = json.writeValueAsString(mask(data));
+                    if (cacheKey != null) {
+                        if (cache.size() >= CACHE_MAX) {
+                            cache.entrySet().removeIf(e -> System.currentTimeMillis() - e.getValue().at() >= cacheTtlMs);
+                            if (cache.size() >= CACHE_MAX) {
+                                cache.clear();
+                            }
+                        }
+                        cache.put(cacheKey, new CachedResult(out, System.currentTimeMillis()));
+                    }
+                    return out;
+                } catch (com.qoder.cs.common.exception.BizException be) {
+                    throw be; // 业务异常（参数缺失/越权/不存在）不重试
+                } catch (Exception ex) {
+                    last = ex;
+                    if (i + 1 < attempts) {
+                        log.debug("工具瞬时失败重试 tool={} attempt={} err={}", name, i + 1, ex.getMessage());
+                    }
+                }
+            }
+            throw last == null ? new IllegalStateException("unknown") : last;
         } catch (Exception e) {
             log.warn("工具执行失败 tool={} session={} err={}", name, session.getId(), e.getMessage());
-            return "{\"error\":\"" + e.getMessage().replace("\"", "'") + "\"}";
+            return "{\"error\":\"" + String.valueOf(e.getMessage()).replace("\"", "'") + "\"}";
         }
     }
 
@@ -93,7 +149,10 @@ public class ToolService {
         switch (name) {
             case "query_ride_order": {
                 requireRideUser(rideUser);
-                String orderId = args.path("orderId").asText("");
+                String orderId = args.path("orderId").asText("").trim();
+                if (orderId.isEmpty()) {
+                    return needParam("orderId", "请提供要查询的打车订单号（如 O12）");
+                }
                 JsonNode order = ride.get("/api/orders/" + enc(orderId));
                 boolean owned = uid.equals(order.path("passengerId").asText())
                         || uid.equals(order.path("driverId").asText());
@@ -133,11 +192,38 @@ public class ToolService {
                 return ride.get("/api/pricing/rules");
             case "query_pp_trade": {
                 requireMerchant(role);
-                return pp.callRead("trade.query", Map.of("orderId", args.path("orderId").asText("")));
+                String orderId = args.path("orderId").asText("").trim();
+                if (orderId.isEmpty()) {
+                    return needParam("orderId", "请提供 payment-pro 订单号（O 开头）");
+                }
+                return pp.callRead("trade.query", Map.of("orderId", orderId));
             }
             case "query_pp_balance": {
                 requireMerchant(role);
-                return pp.callRead("account.balance", Map.of("accountId", args.path("accountId").asText("")));
+                String accountId = args.path("accountId").asText("").trim();
+                if (accountId.isEmpty()) {
+                    return needParam("accountId", "请提供 payment-pro 账户 ID");
+                }
+                return pp.callRead("account.balance", Map.of("accountId", accountId));
+            }
+            case "search_kb": {
+                String query = args.path("query").asText("").trim();
+                if (query.isEmpty()) {
+                    return needParam("query", "请提供要检索的问题关键词");
+                }
+                int topK = Math.max(1, Math.min(args.path("topK").asInt(3), 5));
+                List<KbService.Hit> hits = kb.searchExpanded(query, null, topK);
+                ObjectNode out = json.createObjectNode();
+                var arr = out.putArray("hits");
+                for (KbService.Hit h : hits) {
+                    ObjectNode item = arr.addObject();
+                    item.put("id", h.entry().getId());
+                    item.put("question", h.entry().getQuestion());
+                    item.put("answer", h.entry().getAnswer());
+                    item.put("score", Math.round(h.score() * 100) / 100.0);
+                    item.put("rerankScore", Math.round(h.rerankScore() * 1000) / 1000.0);
+                }
+                return out;
             }
             case "create_ticket": {
                 ObjectNode draft = json.createObjectNode();
@@ -154,6 +240,15 @@ public class ToolService {
             default:
                 throw com.qoder.cs.common.exception.BizException.param("未知工具: " + name);
         }
+    }
+
+    /** 缺参结构化返回：LLM 可据此向用户追问缺失字段，而不是编造查询结果。 */
+    private ObjectNode needParam(String param, String message) {
+        ObjectNode n = json.createObjectNode();
+        n.put("error", "缺少参数 " + param);
+        n.put("needParam", param);
+        n.put("message", message);
+        return n;
     }
 
     private static void requireRideUser(boolean ok) {

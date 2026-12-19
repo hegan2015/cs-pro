@@ -24,6 +24,8 @@ public class LlmProperties {
     private String apiKeyBackup = "";
     /** 视觉模型（含图片的消息改用此模型，同端点；留空=沿用主模型，需主模型本身支持视觉） */
     private String visionModel = "";
+    /** 简单知识型问题的小模型路由（无个人数据/无附件短问；留空=不启用，沿用主模型） */
+    private String simpleModel = "";
     /** 系统提示版本号，随审计落库，用于对比不同提示词的效果 */
     private String promptVersion = "v1.2.0";
     /** 输出侧 PII 打码（手机号/身份证/银行卡号），仅作用于 LLM 生成内容 */

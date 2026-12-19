@@ -45,6 +45,7 @@
       <h2>会话详情 <span class="muted" id="sessId"></span></h2>
       <div id="sessMsgs" style="max-height:360px;overflow:auto"><div class="empty">点击左侧会话查看</div></div>
       <div id="sessActions"></div>
+      <div id="sessCopilot"></div>
     </div>
   </div>
 
@@ -212,7 +213,54 @@ async function loadSessions() {
 async function openSession(id) {
   curSess = id;
   document.getElementById('sessId').textContent = id;
-  await Promise.all([loadSessMsgs(), loadSessState()]);
+  await Promise.all([loadSessMsgs(), loadSessState(), loadCopilot()]);
+}
+
+async function loadCopilot() {
+  if (!curSess) return;
+  try {
+    const d = await CS.get('/api/admin/sessions/' + curSess + '/copilot');
+    const el = document.getElementById('sessCopilot');
+    const stateLabel = {
+      AWAITING_TICKET_CONFIRM: '待确认工单草稿',
+      AWAITING_PARAM: '待补充查询参数',
+      NEED_CLARIFY: '需澄清（低置信）',
+      RESOLVED: '已答复'
+    }[d.state] || d.state || '-';
+    const entities = [];
+    if (d.entities && d.entities.orderIds && d.entities.orderIds.length) entities.push('订单 ' + d.entities.orderIds.join('、'));
+    if (d.entities && d.entities.txnIds && d.entities.txnIds.length) entities.push('支付单 ' + d.entities.txnIds.join('、'));
+    if (d.entities && d.entities.amounts && d.entities.amounts.length) entities.push('金额 ' + d.entities.amounts.join('、'));
+    const replies = (d.suggestedReplies || []).map(r =>
+      `<button class="small ghost" style="margin:4px 6px 0 0" onclick="fillReply(${JSON.stringify(r).replace(/"/g, '&quot;')})">${CS.esc(r)}</button>`).join('');
+    const kb = (d.kbSuggestions || []).map(k =>
+      `<p style="font-size:12px;margin:4px 0"><span class="mono muted">${k.id}</span> ${CS.esc(k.question)}</p>`).join('');
+    const flagged = (d.flaggedReplies || []).map(f =>
+      `<p style="font-size:12px;margin:4px 0"><span class="badge warn">${CS.esc(f.qualityFlags || '')}</span> ${CS.esc((f.content || '').slice(0, 80))}</p>`).join('');
+    el.innerHTML = `<div style="margin-top:12px;border-top:1px solid #eee;padding-top:10px">
+      <div class="row"><b>坐席助手</b>
+        <span class="badge gray">状态 ${CS.esc(stateLabel)}</span>
+        ${d.language ? `<span class="badge">${CS.esc(d.language)}</span>` : ''}
+      </div>
+      ${entities.length ? `<p style="font-size:13px;margin:6px 0"><b>已识别实体：</b>${CS.esc(entities.join('；'))}</p>` : ''}
+      ${d.handoffSummary ? `<details style="margin:6px 0"><summary style="cursor:pointer;font-size:13px">交接摘要</summary>
+        <pre style="white-space:pre-wrap;font-size:12px;background:#f7f7f7;padding:8px;border-radius:6px">${CS.esc(d.handoffSummary)}</pre></details>` : ''}
+      ${d.memoryContext ? `<details style="margin:6px 0"><summary style="cursor:pointer;font-size:13px">会话记忆</summary>
+        <pre style="white-space:pre-wrap;font-size:12px;background:#f7f7f7;padding:8px;border-radius:6px">${CS.esc(d.memoryContext)}</pre></details>` : ''}
+      ${replies ? `<div style="margin:6px 0"><b style="font-size:13px">建议回复</b><div>${replies}</div></div>` : ''}
+      ${kb ? `<div style="margin:6px 0"><b style="font-size:13px">相关知识推荐</b>${kb}</div>` : ''}
+      ${flagged ? `<div style="margin:6px 0"><b style="font-size:13px">质量风险回复</b>${flagged}</div>` : ''}
+      ${d.recentToolTrace ? `<details style="margin:6px 0"><summary style="cursor:pointer;font-size:13px">最近工具调用</summary>
+        <pre style="white-space:pre-wrap;font-size:12px;background:#f7f7f7;padding:8px;border-radius:6px">${CS.esc(d.recentToolTrace)}</pre></details>` : ''}
+    </div>`;
+  } catch (e) { /* 轮询失败忽略 */ }
+}
+
+function fillReply(text) {
+  const input = document.getElementById('replyInput');
+  if (!input) return CS.toast('请先接管会话后再填入回复', true);
+  input.value = text;
+  input.focus();
 }
 
 async function loadSessMsgs() {
@@ -320,7 +368,7 @@ document.getElementById('token').value = localStorage.getItem(CS.tokenKey) || ''
 loadList();
 loadSessions();
 loadBadcases();
-setInterval(() => { loadSessions(); loadSessMsgs(); }, 5000);
+setInterval(() => { loadSessions(); loadSessMsgs(); loadCopilot(); }, 5000);
 </script>
 </body>
 </html>

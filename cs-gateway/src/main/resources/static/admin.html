@@ -187,8 +187,13 @@
       <div id="auditPager"></div>
     </div>
     <div class="card">
-      <h2>坏例队列</h2>
-      <div class="muted" style="margin-bottom:6px">差评 / 智能助手降级的会话；点开查看上下文，再到 FAQ 知识库页签改进条目。</div>
+      <h2>坏例队列
+        <button class="small ghost" onclick="loadBadClusters()">坏例聚类</button>
+        <button class="small ghost" onclick="loadEvalSummary()">评测汇总</button>
+      </h2>
+      <div class="muted" style="margin-bottom:6px">差评 / 智能助手降级的会话；点开查看上下文并生成 FAQ 草稿，人工审核后回灌知识库。</div>
+      <div id="evalSummary"></div>
+      <div id="badClusters"></div>
       <div id="badList"></div>
       <div id="badPager"></div>
       <div id="badDetail"></div>
@@ -583,14 +588,90 @@ async function showBadMsgs(id) {
   try {
     const list = await CS.get('/api/admin/sessions/' + id + '/messages');
     document.getElementById('badDetail').innerHTML =
-      `<h3 style="margin-top:12px">会话上下文 <span class="mono">${id}</span></h3>
+      `<h3 style="margin-top:12px">会话上下文 <span class="mono">${id}</span>
+        <button class="small" onclick="loadKbDraft('${id}')">生成 FAQ 草稿</button></h3>
       <div style="max-height:300px;overflow:auto">` +
       (list.length ? list.map(m => `<p style="font-size:13px;margin-bottom:8px">
         <b>${m.role === 'USER' ? '用户' : '机器人'}</b>
         <span class="muted">${CS.time(m.createdAt)}</span>
+        ${m.qualityFlags ? '<span class="badge warn">' + CS.esc(m.qualityFlags) + '</span>' : ''}
         ${m.kbRefs ? '<span class="mono muted"> refs:' + CS.esc(m.kbRefs) + '</span>' : ''}
         <br>${CS.esc(m.content || '')}</p>`).join('')
-        : '<div class="empty">暂无消息</div>') + '</div>';
+        : '<div class="empty">暂无消息</div>') + '</div><div id="kbDraftBox"></div>';
+    loadKbDraft(id);
+  } catch (e) { CS.toast(e.message, true); }
+}
+
+let draftSessionId = null;
+
+async function loadKbDraft(id) {
+  draftSessionId = id;
+  try {
+    const d = await CS.get('/api/admin/badcases/' + id + '/kb-draft');
+    const similar = (d.similarKb || []).map(k =>
+      `<span class="badge">${CS.esc(k.id)} ${CS.esc(k.question)} (${k.rerankScore})</span>`).join(' ');
+    const box = document.getElementById('kbDraftBox');
+    if (!box) return;
+    box.innerHTML = `<div style="margin-top:12px;padding:10px;border:1px solid #eee;border-radius:8px">
+      <div class="row" style="margin-bottom:8px">
+        <b>FAQ 草稿（需人工审核）</b>
+        <span class="badge ${d.suggestedAction === 'UPDATE_EXISTING' ? 'warn' : 'ok'}">${d.suggestedAction === 'UPDATE_EXISTING' ? '建议更新已有条目 ' + CS.esc(d.targetKbId || '') : '建议新建条目'}</span>
+        ${d.qualityFlags ? '<span class="badge err">' + CS.esc(d.qualityFlags) + '</span>' : ''}
+      </div>
+      ${similar ? `<p style="font-size:12px;margin-bottom:8px">相似知识：${similar}</p>` : ''}
+      <label>问题</label><input id="draftQuestion" value="${CS.esc(d.question || '')}">
+      <label>答案</label><textarea id="draftAnswer">${CS.esc(d.answer || '')}</textarea>
+      <div class="row">
+        <div style="flex:1"><label>分类</label><input id="draftCategory" value="${CS.esc(d.category || '')}"></div>
+        <div style="flex:1"><label>关键词（逗号分隔）</label><input id="draftKeywords" value="${CS.esc(d.keywords || '')}"></div>
+      </div>
+      <button style="margin-top:8px" onclick="applyKbDraft()">审核通过并回灌知识库</button>
+    </div>`;
+  } catch (e) { CS.toast(e.message, true); }
+}
+
+async function applyKbDraft() {
+  if (!draftSessionId) return;
+  const body = {
+    question: document.getElementById('draftQuestion').value,
+    answer: document.getElementById('draftAnswer').value,
+    category: document.getElementById('draftCategory').value,
+    keywords: document.getElementById('draftKeywords').value
+  };
+  try {
+    const e = await CS.post('/api/admin/badcases/' + draftSessionId + '/kb-draft/apply', body);
+    CS.toast('已回灌知识库：' + e.id);
+    document.getElementById('kbDraftBox').innerHTML =
+      `<p style="font-size:13px;margin-top:10px">已创建知识条目 <span class="mono">${CS.esc(e.id)}</span>：${CS.esc(e.question)}</p>`;
+  } catch (err) { CS.toast(err.message, true); }
+}
+
+async function loadBadClusters() {
+  const el = document.getElementById('badClusters');
+  try {
+    const d = await CS.get('/api/admin/badcases/clusters?limit=50');
+    if (!d.clusters.length) { el.innerHTML = '<div class="empty">暂无可聚类的坏例</div>'; return; }
+    el.innerHTML = '<div style="margin:10px 0"><b>坏例主题聚类（共 ' + d.total + ' 条）</b>' +
+      '<table><tr><th>主题</th><th>数量</th><th>样例问题</th><th>建议问题</th></tr>' +
+      d.clusters.map(c => `<tr>
+        <td>${CS.esc(c.theme)}</td><td>${c.count}</td>
+        <td>${(c.sampleQuestions || []).map(q => CS.esc(q)).join('<br>')}</td>
+        <td>${CS.esc(c.suggestedQuestion || '')}</td></tr>`).join('') + '</table></div>';
+  } catch (e) { CS.toast(e.message, true); }
+}
+
+async function loadEvalSummary() {
+  const el = document.getElementById('evalSummary');
+  try {
+    const d = await CS.get('/api/admin/eval/summary');
+    const q = Object.entries(d.qualityFlags || {}).map(([k, v]) => `${k}: ${v}`).join(' · ') || '-';
+    const st = Object.entries(d.llmStatus || {}).map(([k, v]) => `${k}: ${v}`).join(' · ') || '-';
+    el.innerHTML = `<div style="margin:10px 0;padding:10px;background:#f7f7f7;border-radius:8px;font-size:13px;line-height:1.9">
+      <b>评测汇总</b>：机器人消息 ${d.botMessages} 条，质量标注率 ${(d.flaggedRate * 100).toFixed(2)}%（${CS.esc(q)}）<br>
+      LLM 调用 ${d.llmCalls} 次，成功 ${d.llmOk}，降级率 ${(d.degradedRate * 100).toFixed(2)}%（${CS.esc(st)}）<br>
+      坏例会话 ${d.badcases} 个；Top 引用解决率：
+      ${(d.topCitationStats || []).map(c => `${CS.esc(c.question)} ${c.rate == null ? '观察期' : c.rate + '%'}`).join('；') || '-'}
+    </div>`;
   } catch (e) { CS.toast(e.message, true); }
 }
 

@@ -258,3 +258,19 @@ CREATE TABLE IF NOT EXISTS cs_task_lock (
     owner      VARCHAR(64) NOT NULL,
     expire_at  BIGINT      NOT NULL
 );
+
+-- 智能性提升：会话记忆/实体卡/跨会话画像 + 回复质量标注
+CREATE SEQUENCE IF NOT EXISTS seq_memory START WITH 1;
+ALTER TABLE cs_message ADD COLUMN IF NOT EXISTS quality_flags VARCHAR(128);
+CREATE TABLE IF NOT EXISTS cs_session_memory (
+    id          VARCHAR(32) PRIMARY KEY,
+    scope_key   VARCHAR(96) NOT NULL,
+    user_id     VARCHAR(32) NOT NULL,
+    tenant_code VARCHAR(32) NOT NULL,
+    kind        VARCHAR(16) NOT NULL,
+    content     CLOB NOT NULL,
+    created_at  BIGINT NOT NULL,
+    updated_at  BIGINT NOT NULL,
+    CONSTRAINT uk_memory_scope_kind UNIQUE (scope_key, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_user ON cs_session_memory (user_id, tenant_code, kind);

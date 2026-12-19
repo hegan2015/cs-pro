@@ -104,6 +104,10 @@ public class CsProperties {
         private int asyncQueue = 200;
         /** MVC 异步超时（毫秒） */
         private long asyncTimeoutMs = 120_000;
+        /** Prompt A/B：命中比例（0-100，按会话哈希确定性分流）；0=关闭（全部 A） */
+        private int promptAbPercent = 0;
+        /** B 组附加提示（追加到系统提示末尾，便于在线对比提示词版本效果） */
+        private String promptAbSuffix = "";
     }
 
     @Data
@@ -114,5 +118,10 @@ public class CsProperties {
         private int lookbackHours = 24;
         /** 单轮每类事件最多推送条数 */
         private int maxPerPoll = 10;
+        /** 单用户每小时主动推送上限（频控，0=不限） */
+        private int maxPerHourPerUser = 30;
+        /** 免打扰时段（0-23 点，start==end 或负数=关闭）；命中时段的事件记为 QUIET 不推送 */
+        private int quietStartHour = -1;
+        private int quietEndHour = -1;
     }
 }

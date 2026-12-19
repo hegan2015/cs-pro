@@ -41,6 +41,22 @@ public class KbService {
     @org.springframework.beans.factory.annotation.Value("${cs.vector.rrf-k:60}")
     private int rrfK;
 
+    /** 精排开关与低置信阈值：关闭时保持 RRF/BM25 原顺序（一键回滚） */
+    @org.springframework.beans.factory.annotation.Value("${cs.kb.rerank-enabled:true}")
+    private boolean rerankEnabled;
+
+    @org.springframework.beans.factory.annotation.Value("${cs.kb.low-confidence-threshold:0.32}")
+    private double lowConfidenceThreshold;
+
+    @org.springframework.beans.factory.annotation.Value("${cs.kb.direct-threshold:1.0}")
+    private double directThreshold;
+
+    @org.springframework.beans.factory.annotation.Value("${cs.kb.vector-direct-threshold:0.65}")
+    private double vectorDirectThreshold;
+
+    @org.springframework.beans.factory.annotation.Value("${cs.kb.expand-queries:true}")
+    private boolean expandQueries;
+
     /** TopK 结果短 TTL 缓存：高频重复问题免重复检索；KB 任何变更（rebuildIndex）即失效 */
     @org.springframework.beans.factory.annotation.Value("${cs.kb.cache-ttl-ms:30000}")
     private long cacheTtlMs;
@@ -50,10 +66,14 @@ public class KbService {
     private record CachedHits(List<Hit> hits, long at) {
     }
 
-    /** score 为 BM25 分，vectorScore 为向量 cosine 分（未命中向量为 0）；直答判定分别用各自阈值。 */
-    public record Hit(KbEntryDTO entry, double score, double vectorScore) {
+    /** score 为 BM25 分，vectorScore 为向量 cosine 分，rerankScore 为本地精排 [0,1]；直答判定用 BM25/向量各自阈值。 */
+    public record Hit(KbEntryDTO entry, double score, double vectorScore, double rerankScore) {
         public Hit(KbEntryDTO entry, double score) {
-            this(entry, score, 0.0);
+            this(entry, score, 0.0, 0.0);
+        }
+
+        public Hit(KbEntryDTO entry, double score, double vectorScore) {
+            this(entry, score, vectorScore, 0.0);
         }
     }
 
@@ -117,6 +137,19 @@ public class KbService {
             }
             ids = com.qoder.cs.kb.vector.VectorIndex.rrfFuse(bmIds, vecIds, rrfK, limit);
         }
+        List<Hit> hits = buildHits(ids, query, bmScores, vecScores);
+        if (cacheTtlMs > 0) {
+            if (searchCache.size() >= CACHE_MAX) {
+                evictCache(now);
+            }
+            searchCache.put(key, new CachedHits(hits, now));
+        }
+        return hits;
+    }
+
+    /** 按 id 取条目并做本地精排；精排开启时按 rerankScore 降序（稳定排序），关闭时保持原顺序。 */
+    private List<Hit> buildHits(List<String> ids, String rerankQuery, Map<String, Double> bmScores,
+                                Map<String, Double> vecScores, Map<String, Double> extraRank) {
         List<Hit> hits = new ArrayList<>(ids.size());
         if (!ids.isEmpty()) {
             Map<String, KbEntryDTO> byId = new LinkedHashMap<>();
@@ -130,13 +163,92 @@ public class KbService {
                 }
             }
         }
+        double maxBm = 0.0;
+        for (Hit h : hits) {
+            maxBm = Math.max(maxBm, h.score());
+        }
+        List<Hit> scored = new ArrayList<>(hits.size());
+        for (Hit h : hits) {
+            double rr = LocalReranker.score(rerankQuery, h.entry(), h.score(), maxBm, h.vectorScore());
+            scored.add(new Hit(h.entry(), h.score(), h.vectorScore(), rr));
+        }
+        if (rerankEnabled) {
+            scored.sort(java.util.Comparator.comparingDouble(Hit::rerankScore).reversed());
+        }
+        return scored;
+    }
+
+    private List<Hit> buildHits(List<String> ids, String rerankQuery, Map<String, Double> bmScores,
+                                Map<String, Double> vecScores) {
+        return buildHits(ids, rerankQuery, bmScores, vecScores, Map.of());
+    }
+
+    /**
+     * 多查询融合检索：追问改写/英文扩展/去实体查询各自召回，RRF 融合后本地精排。
+     * 单查询直接复用 search（保留原缓存与顺序语义）。
+     */
+    public List<Hit> searchExpanded(String current, String prevUser, int limit) {
+        if (!expandQueries) {
+            return search(current, limit);
+        }
+        List<String> queries = QueryRewriter.buildQueries(current, prevUser, 4);
+        if (queries.size() <= 1) {
+            return search(queries.isEmpty() ? current : queries.get(0), limit);
+        }
+        String key = "expanded|" + normalizeKey(current) + "|" + normalizeKey(prevUser) + "|" + limit;
+        long now = System.currentTimeMillis();
+        CachedHits cached = searchCache.get(key);
+        if (cached != null && now - cached.at() < cacheTtlMs) {
+            return cached.hits();
+        }
+        int fetch = Math.max(limit * 2, 6);
+        Map<String, Double> fused = new LinkedHashMap<>();
+        Map<String, Double> bm = new LinkedHashMap<>();
+        Map<String, Double> vec = new LinkedHashMap<>();
+        for (String q : queries) {
+            List<Hit> sub = search(q, fetch);
+            for (int i = 0; i < sub.size(); i++) {
+                Hit h = sub.get(i);
+                String id = h.entry().getId();
+                fused.merge(id, 1.0 / (rrfK + i + 1), Double::sum);
+                bm.merge(id, h.score(), Math::max);
+                vec.merge(id, h.vectorScore(), Math::max);
+            }
+        }
+        List<String> ids = new ArrayList<>(fused.entrySet().stream()
+                .sorted((a, b) -> Double.compare(b.getValue(), a.getValue()))
+                .limit(fetch)
+                .map(Map.Entry::getKey)
+                .toList());
+        List<Hit> hits = buildHits(ids, current + " " + String.join(" ", queries), bm, vec);
+        List<Hit> limited = hits.size() > limit ? new ArrayList<>(hits.subList(0, limit)) : hits;
         if (cacheTtlMs > 0) {
             if (searchCache.size() >= CACHE_MAX) {
                 evictCache(now);
             }
-            searchCache.put(key, new CachedHits(hits, now));
+            searchCache.put(key, new CachedHits(limited, now));
         }
-        return hits;
+        return limited;
+    }
+
+    /** 低置信判定：空结果、或精排分与 BM25/向量直答阈值均未过线 → 提示模型/用户澄清而非硬答。 */
+    public boolean isLowConfidence(List<Hit> hits) {
+        if (hits == null || hits.isEmpty()) {
+            return true;
+        }
+        Hit top = hits.get(0);
+        if (top.score() >= directThreshold || top.vectorScore() >= vectorDirectThreshold) {
+            return false;
+        }
+        return !rerankEnabled || top.rerankScore() < lowConfidenceThreshold;
+    }
+
+    public double getLowConfidenceThreshold() {
+        return lowConfidenceThreshold;
+    }
+
+    public boolean isRerankEnabled() {
+        return rerankEnabled;
     }
 
     /** 缓存键规范化：小写 + 去首尾空白 + 折叠空白，规避大小写/空白导致的假未命中。 */

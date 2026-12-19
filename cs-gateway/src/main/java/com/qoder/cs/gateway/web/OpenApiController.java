@@ -9,6 +9,7 @@ import com.qoder.cs.core.ticket.TicketService;
 import com.qoder.cs.facade.dto.SessionDTO;
 import com.qoder.cs.facade.dto.TicketDTO;
 import com.qoder.cs.facade.request.OpenTicketCreateRequest;
+import com.qoder.cs.facade.request.ProactiveEventRequest;
 import com.qoder.cs.facade.request.TicketCreateRequest;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
@@ -35,6 +36,7 @@ public class OpenApiController {
     private final SessionMapper sessions;
     private final com.qoder.cs.core.billing.InvoiceService invoices;
     private final TicketService tickets;
+    private final com.qoder.cs.core.proactive.ProactiveService proactive;
 
     private String tenantCode(HttpServletRequest req) {
         return (String) req.getAttribute(OpenKeyAuthFilter.ATTR_TENANT_CODE);
@@ -94,6 +96,13 @@ public class OpenApiController {
         create.setOrderId(req.getOrderId());
         create.setAttachments(req.getAttachments());
         return Result.ok(tickets.create(create, req.getUserId().trim(), source));
+    }
+
+    /** 上游业务事件接入主动服务（eventKey 幂等；租户由 X-Open-Key 强制隔离）。 */
+    @PostMapping("/events")
+    public Result<Map<String, Object>> ingestEvent(HttpServletRequest req,
+                                                   @RequestBody ProactiveEventRequest body) {
+        return Result.ok(proactive.ingest(tenantCode(req), body));
     }
 
     /** 上游按用户回查工单进度（userId 必填，可选 status 过滤；分页契约 {total,list}）。 */

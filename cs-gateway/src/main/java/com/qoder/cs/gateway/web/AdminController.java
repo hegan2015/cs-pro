@@ -1,6 +1,7 @@
 package com.qoder.cs.gateway.web;
 
 import com.qoder.cs.common.result.Result;
+import com.qoder.cs.core.chat.BadcaseOps;
 import com.qoder.cs.core.chat.ChatService;
 import com.qoder.cs.core.chat.LlmCallMapper;
 import com.qoder.cs.core.seed.SeedService;
@@ -26,6 +27,7 @@ public class AdminController {
 
     private final StatsService stats;
     private final ChatService chat;
+    private final BadcaseOps badcaseOps;
     private final TicketService tickets;
     private final KbService kb;
     private final LlmCallMapper llmCalls;
@@ -89,6 +91,12 @@ public class AdminController {
     @GetMapping("/sessions/{id}/messages")
     public Result<List<MessageDTO>> sessionMessages(@PathVariable String id) {
         return Result.ok(chat.messages(id));
+    }
+
+    /** 坐席 Copilot：交接摘要 + 记忆画像 + 知识推荐 + 建议回复 + 实体/质量提示。 */
+    @GetMapping("/sessions/{id}/copilot")
+    public Result<Map<String, Object>> sessionCopilot(@PathVariable String id) {
+        return Result.ok(chat.copilot(id));
     }
 
     // ---- 人工接管 ----
@@ -225,6 +233,31 @@ public class AdminController {
     public Result<Map<String, Object>> badcases(@RequestParam(defaultValue = "1") int page,
                                                 @RequestParam(defaultValue = "20") int size) {
         return Result.ok(chat.badcases(page, size));
+    }
+
+    @GetMapping("/badcases/clusters")
+    public Result<Map<String, Object>> badcaseClusters(@RequestParam(defaultValue = "50") int limit) {
+        return Result.ok(badcaseOps.clusters(limit));
+    }
+
+    @GetMapping("/badcases/{sessionId}/kb-draft")
+    public Result<Map<String, Object>> badcaseKbDraft(@PathVariable String sessionId) {
+        return Result.ok(badcaseOps.kbDraft(sessionId));
+    }
+
+    /** 人工审核后回灌：body 可覆盖 question/answer/category/keywords。 */
+    @PostMapping("/badcases/{sessionId}/kb-draft/apply")
+    public Result<KbEntryDTO> applyBadcaseKbDraft(@PathVariable String sessionId,
+                                                  @RequestBody(required = false) Map<String, String> body) {
+        KbEntryDTO e = badcaseOps.applyDraft(sessionId, body);
+        audit("KB_DRAFT_APPLY", e.getId(), sessionId);
+        return Result.ok(e);
+    }
+
+    /** 评测/可信度汇总：质量标注分布、LLM 状态与降级率、引用解决率。 */
+    @GetMapping("/eval/summary")
+    public Result<Map<String, Object>> evalSummary() {
+        return Result.ok(badcaseOps.evalSummary());
     }
 
     // ---- 主动服务事件 ----

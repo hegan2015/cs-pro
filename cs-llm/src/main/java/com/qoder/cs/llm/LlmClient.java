@@ -54,15 +54,27 @@ public class LlmClient {
     }
 
     private Endpoint primary() {
-        return new Endpoint(props.getBaseUrl(), props.getModel(), props.getApiKey());
+        return primary(null);
+    }
+
+    /** modelOverride 非空用于小模型路由：仍走主端点，仅覆盖 model（熔断键随模型独立）。 */
+    private Endpoint primary(String modelOverride) {
+        String model = modelOverride == null || modelOverride.isBlank() ? props.getModel() : modelOverride;
+        return new Endpoint(props.getBaseUrl(), model, props.getApiKey());
     }
 
     private Endpoint backup() {
+        return backup(null);
+    }
+
+    private Endpoint backup(String modelOverride) {
         if (props.getBaseUrlBackup() == null || props.getBaseUrlBackup().isBlank()) {
             return null;
         }
-        String model = props.getModelBackup() == null || props.getModelBackup().isBlank()
-                ? props.getModel() : props.getModelBackup();
+        String model = modelOverride != null && !modelOverride.isBlank()
+                ? modelOverride
+                : (props.getModelBackup() == null || props.getModelBackup().isBlank()
+                ? props.getModel() : props.getModelBackup());
         String key = props.getApiKeyBackup() == null || props.getApiKeyBackup().isBlank()
                 ? props.getApiKey() : props.getApiKeyBackup();
         return new Endpoint(props.getBaseUrlBackup(), model, key);
@@ -111,18 +123,25 @@ public class LlmClient {
     /** 路由链：主端点（含重试/熔断）失败且未出流时切备用端点；均已失败则抛出由调用方降级 FAQ。 */
     public ChatResult chat(List<ChatMessage> messages, List<ToolSpec> tools, Consumer<String> onToken,
                            int maxTokens) {
+        return chat(messages, tools, onToken, maxTokens, null);
+    }
+
+    /** 带模型覆盖的入口（小模型路由）：modelOverride 为空等价默认主/备模型。 */
+    public ChatResult chat(List<ChatMessage> messages, List<ToolSpec> tools, Consumer<String> onToken,
+                           int maxTokens, String modelOverride) {
         if (!props.configured()) {
             throw new LlmException("LLM 未配置 apiKey");
         }
+        Endpoint p = primary(modelOverride);
         LlmException last;
         try {
-            return attempt(primary(), messages, tools, onToken, maxTokens);
+            return attempt(p, messages, tools, onToken, maxTokens);
         } catch (LlmException e) {
             last = e;
-            Endpoint b = backup();
+            Endpoint b = backup(modelOverride);
             // 已推送流式片段时不切备用，避免用户看到重复内容；部分内容随异常保留
             if (b != null && !e.isStreamed()) {
-                log.warn("LLM 主端点 {} 失败（{}），路由备用端点 {}", primary().key(), e.getMessage(), b.key());
+                log.warn("LLM 主端点 {} 失败（{}），路由备用端点 {}", p.key(), e.getMessage(), b.key());
                 try {
                     return attempt(b, messages, tools, onToken, maxTokens);
                 } catch (LlmException e2) {

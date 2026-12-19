@@ -18,6 +18,8 @@ cs.llm.model-backup=
 cs.llm.api-key-backup=
 # 视觉模型：用户附图片的消息改用此模型（同端点；留空=沿用主模型，需主模型支持视觉）
 cs.llm.vision-model=
+# 小模型：寒暄/标题/摘要等低价值调用改用此模型（同端点；留空=沿用主模型）
+cs.llm.simple-model=
 # 系统提示版本号（随 cs_llm_call 审计落库，用于提示词效果对比）
 cs.llm.prompt-version=v1.2.0
 # 输出侧 PII 打码（手机号/身份证/银行卡号），仅作用于 LLM 生成内容

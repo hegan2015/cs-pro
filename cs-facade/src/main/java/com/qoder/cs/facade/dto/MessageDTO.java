@@ -20,4 +20,6 @@ public class MessageDTO {
     private String toolTrace;
     /** 图片附件 URL 逗号列表（仅 USER 消息，/uploads/ 相对路径） */
     private String attachments;
+    /** 回复质量标注（逗号分隔：UNGROUNDED/TOOL_ERROR_IGNORED/FABRICATION/EMPTY/LOW_CONFIDENCE） */
+    private String qualityFlags;
 }
