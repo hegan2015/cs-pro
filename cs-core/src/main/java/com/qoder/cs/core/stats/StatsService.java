@@ -6,6 +6,7 @@ import com.qoder.cs.core.chat.LlmCallMapper;
 import com.qoder.cs.core.chat.MessageMapper;
 import com.qoder.cs.core.chat.SessionMapper;
 import com.qoder.cs.core.subscription.SubscriptionService;
+import com.qoder.cs.core.support.TaskLease;
 import com.qoder.cs.core.ticket.RatingMapper;
 import com.qoder.cs.core.ticket.TicketMapper;
 import com.qoder.cs.facade.dto.KbEntryDTO;
@@ -13,6 +14,7 @@ import com.qoder.cs.kb.KbService;
 import com.qoder.cs.llm.LlmClient;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
@@ -43,8 +45,40 @@ public class StatsService {
     private final RideClient ride;
     private final PaymentProClient pp;
     private final SubscriptionService subscriptions;
+    private final TaskLease lease;
 
+    @Value("${cs.stats.cache-ttl-ms:10000}")
+    private long cacheTtlMs;
+
+    private volatile Map<String, Object> overviewCache;
+    private volatile long overviewCacheAt;
+
+    /** 概览聚合较重（20+ COUNT/聚合）：短 TTL 缓存 + 双检锁，避免看板并发刷新反复全量聚合。 */
     public Map<String, Object> overview() {
+        long ttl = cacheTtlMs;
+        if (ttl > 0) {
+            Map<String, Object> cached = overviewCache;
+            if (cached != null && System.currentTimeMillis() - overviewCacheAt < ttl) {
+                return cached;
+            }
+        }
+        synchronized (this) {
+            if (ttl > 0) {
+                Map<String, Object> cached = overviewCache;
+                if (cached != null && System.currentTimeMillis() - overviewCacheAt < ttl) {
+                    return cached;
+                }
+            }
+            Map<String, Object> fresh = buildOverview();
+            if (ttl > 0) {
+                overviewCache = fresh;
+                overviewCacheAt = System.currentTimeMillis();
+            }
+            return fresh;
+        }
+    }
+
+    private Map<String, Object> buildOverview() {
         long todayStart = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
         long tomorrowStart = todayStart + 86_400_000L;
         Map<String, Object> out = new LinkedHashMap<>();
@@ -70,12 +104,13 @@ public class StatsService {
         tickets.put("today", ticketMapper.countBetween(todayStart, tomorrowStart));
         out.put("tickets", tickets);
 
+        List<KbEntryDTO> kbEntries = kb.list();
         long kbHits = 0;
-        for (KbEntryDTO e : kb.list()) {
+        for (KbEntryDTO e : kbEntries) {
             kbHits += e.getHitCount() == null ? 0 : e.getHitCount();
         }
         Map<String, Object> knowledge = new LinkedHashMap<>();
-        knowledge.put("entries", kb.list().size());
+        knowledge.put("entries", kbEntries.size());
         knowledge.put("hits", kbHits);
         out.put("kb", knowledge);
 
@@ -148,12 +183,19 @@ public class StatsService {
 
     @Scheduled(fixedDelay = 600_000, initialDelay = 30_000)
     public void snapshotToday() {
-        LocalDate today = LocalDate.now();
-        long start = today.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
-        long end = start + 86_400_000L;
-        String day = today.format(DAY);
-        statsMapper.upsertDaily(day, "sessions", sessionMapper.count(null, start, end - 1));
-        statsMapper.upsertDaily(day, "messages", messageMapper.countBetween(start, end));
-        statsMapper.upsertDaily(day, "tickets", ticketMapper.countBetween(start, end));
+        if (!lease.tryAcquire("stats-snapshot", 300_000)) {
+            return;
+        }
+        try {
+            LocalDate today = LocalDate.now();
+            long start = today.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+            long end = start + 86_400_000L;
+            String day = today.format(DAY);
+            statsMapper.upsertDaily(day, "sessions", sessionMapper.count(null, start, end - 1));
+            statsMapper.upsertDaily(day, "messages", messageMapper.countBetween(start, end));
+            statsMapper.upsertDaily(day, "tickets", ticketMapper.countBetween(start, end));
+        } finally {
+            lease.release("stats-snapshot");
+        }
     }
 }

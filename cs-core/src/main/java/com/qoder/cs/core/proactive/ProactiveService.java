@@ -6,6 +6,7 @@ import com.qoder.cs.core.biz.RideClient;
 import com.qoder.cs.core.chat.ChatService;
 import com.qoder.cs.core.chat.SessionMapper;
 import com.qoder.cs.core.config.CsProperties;
+import com.qoder.cs.core.support.TaskLease;
 import com.qoder.cs.facade.dto.ProactiveEventDTO;
 import com.qoder.cs.facade.dto.SessionDTO;
 import com.qoder.cs.facade.request.SessionCreateRequest;
@@ -37,6 +38,7 @@ public class ProactiveService {
     private final SessionMapper sessions;
     private final ChatService chat;
     private final CsProperties props;
+    private final TaskLease lease;
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(3)).build();
@@ -50,15 +52,22 @@ public class ProactiveService {
         if (!props.getProactive().isEnabled()) {
             return;
         }
-        try {
-            pollRideExpired();
-        } catch (Exception e) {
-            log.debug("主动服务 ride 事件源跳过: {}", e.getMessage());
+        if (!lease.tryAcquire("proactive-poll", 30_000)) {
+            return; // 其他实例正在轮询，本轮跳过（event_key 主键仍兜底幂等）
         }
         try {
-            pollPaymentFailed();
-        } catch (Exception e) {
-            log.debug("主动服务 payment 事件源跳过: {}", e.getMessage());
+            try {
+                pollRideExpired();
+            } catch (Exception e) {
+                log.debug("主动服务 ride 事件源跳过: {}", e.getMessage());
+            }
+            try {
+                pollPaymentFailed();
+            } catch (Exception e) {
+                log.debug("主动服务 payment 事件源跳过: {}", e.getMessage());
+            }
+        } finally {
+            lease.release("proactive-poll");
         }
     }
 

@@ -41,9 +41,25 @@ cs:
   chat:
     # 每租户 LLM 并发上限（0=不限）；超限立即 429
     tenant-concurrency: ${CS_TENANT_CONCURRENCY:2}
+    # SSE token 合批窗口（毫秒，0=逐 token 直发）
+    sse-batch-ms: ${CS_SSE_BATCH_MS:30}
+    # MVC 异步 LLM 请求线程池（I/O 等待为主，可配）
+    async-core: ${CS_ASYNC_CORE:16}
+    async-max: ${CS_ASYNC_MAX:64}
+    async-queue: ${CS_ASYNC_QUEUE:200}
+    async-timeout-ms: ${CS_ASYNC_TIMEOUT_MS:120000}
   kb:
     # TopK 检索结果缓存 TTL（毫秒，0=关闭）；KB 变更即时失效
     cache-ttl-ms: ${CS_KB_CACHE_TTL_MS:30000}
+    # 注入 prompt 的 KB 参考截断与总预算（字符）
+    answer-max-chars: ${CS_KB_ANSWER_MAX_CHARS:500}
+    prompt-max-chars: ${CS_KB_PROMPT_MAX_CHARS:1500}
+  stats:
+    # overview 聚合结果缓存 TTL（毫秒，0=关闭）
+    cache-ttl-ms: ${CS_STATS_CACHE_TTL_MS:10000}
+  metrics:
+    # Prometheus 抓取渲染缓存 TTL（毫秒，0=关闭）
+    cache-ttl-ms: ${CS_METRICS_CACHE_TTL_MS:5000}
   vector:
     # 混合检索（BM25+向量 RRF）；容器不可达自动降级纯 BM25
     enabled: ${CS_VECTOR_ENABLED:true}

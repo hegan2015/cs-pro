@@ -246,3 +246,15 @@ CREATE INDEX IF NOT EXISTS idx_proactive_tenant ON cs_proactive_event (tenant_id
 ALTER TABLE cs_ticket ADD COLUMN IF NOT EXISTS user_name VARCHAR(64);
 ALTER TABLE cs_ticket ADD COLUMN IF NOT EXISTS description CLOB;
 CREATE INDEX IF NOT EXISTS idx_ticket_source ON cs_ticket (source, created_at);
+
+-- 性能索引（幂等，与 db/schema-mysql.sql 保持一致）：覆盖热路径过滤/排序键
+CREATE INDEX IF NOT EXISTS idx_llm_call_session_status ON cs_llm_call (session_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_session_tenant_status_created ON cs_session (tenant_code, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_message_created ON cs_message (created_at);
+
+-- 多实例定时任务租约（避免多实例重复全量聚合/回查）
+CREATE TABLE IF NOT EXISTS cs_task_lock (
+    name       VARCHAR(64) PRIMARY KEY,
+    owner      VARCHAR(64) NOT NULL,
+    expire_at  BIGINT      NOT NULL
+);

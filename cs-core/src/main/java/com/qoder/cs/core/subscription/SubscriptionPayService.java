@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.qoder.cs.common.exception.BizException;
 import com.qoder.cs.core.biz.PaymentProClient;
 import com.qoder.cs.core.config.CsProperties;
+import com.qoder.cs.core.support.TaskLease;
 import com.qoder.cs.facade.dto.SubOrderDTO;
 import com.qoder.cs.facade.dto.TenantDTO;
 import lombok.RequiredArgsConstructor;
@@ -35,6 +36,7 @@ public class SubscriptionPayService {
     private final PaymentProClient pp;
     private final CsProperties props;
     private final TransactionTemplate tx;
+    private final TaskLease lease;
 
     public boolean payEnabled() {
         return pp.enabled();
@@ -105,12 +107,19 @@ public class SubscriptionPayService {
         if (!pp.enabled()) {
             return;
         }
-        for (SubOrderDTO order : orderMapper.selectPending()) {
-            try {
-                settle(order);
-            } catch (Exception e) {
-                log.warn("订阅单回查失败 subOrder={} err={}", order.getId(), e.getMessage());
+        if (!lease.tryAcquire("pp-drive-pending", 60_000)) {
+            return; // 其他实例正在回查，本轮跳过（settle 本身 CAS 幂等）
+        }
+        try {
+            for (SubOrderDTO order : orderMapper.selectPending(100)) {
+                try {
+                    settle(order);
+                } catch (Exception e) {
+                    log.warn("订阅单回查失败 subOrder={} err={}", order.getId(), e.getMessage());
+                }
             }
+        } finally {
+            lease.release("pp-drive-pending");
         }
     }
 

@@ -11,6 +11,7 @@ import java.util.regex.Pattern;
  * 分词：ASCII 字母数字词 + CJK 单字与相邻二元组（bigram 携带更多语义）。
  * 查询扩展：同义词表（classpath:/synonyms.txt，每行逗号分组）命中时把同组词并入查询，弥补无分词的召回短板。
  * 线程安全：rebuild 生成新索引后原子替换引用，读路径无锁。
+ * 倒排 postings：查询只扫描命中词的文档集，不再全量遍历所有文档。
  */
 public class Bm25Index {
 
@@ -23,61 +24,90 @@ public class Bm25Index {
     public record Scored(String id, double score) {
     }
 
-    private record Doc(String id, int length, Map<String, Integer> tf) {
+    private record Posting(int doc, int tf) {
     }
 
-    private volatile Snapshot snapshot = new Snapshot(List.of(), Map.of(), 0);
-
-    private record Snapshot(List<Doc> docs, Map<String, Integer> df, double avgLen) {
+    private record Snapshot(String[] ids, int[] lens, Map<String, List<Posting>> postings,
+                            Map<String, Integer> df, double avgLen) {
+        static final Snapshot EMPTY = new Snapshot(new String[0], new int[0], Map.of(), Map.of(), 0);
     }
+
+    private volatile Snapshot snapshot = Snapshot.EMPTY;
 
     public void rebuild(Map<String, String> documents) {
-        List<Doc> docs = new ArrayList<>();
+        int n = documents.size();
+        if (n == 0) {
+            snapshot = Snapshot.EMPTY;
+            return;
+        }
+        String[] ids = new String[n];
+        int[] lens = new int[n];
+        Map<String, List<Posting>> postings = new HashMap<>();
         Map<String, Integer> df = new HashMap<>();
         long totalLen = 0;
+        int i = 0;
         for (var e : documents.entrySet()) {
             Map<String, Integer> tf = tokenize(e.getValue());
             int len = tf.values().stream().mapToInt(Integer::intValue).sum();
-            docs.add(new Doc(e.getKey(), len, tf));
+            ids[i] = e.getKey();
+            lens[i] = len;
             totalLen += len;
-            for (String term : tf.keySet()) {
-                df.merge(term, 1, Integer::sum);
+            for (Map.Entry<String, Integer> te : tf.entrySet()) {
+                postings.computeIfAbsent(te.getKey(), k -> new ArrayList<>()).add(new Posting(i, te.getValue()));
+                df.merge(te.getKey(), 1, Integer::sum);
             }
+            i++;
         }
-        double avg = docs.isEmpty() ? 0 : (double) totalLen / docs.size();
-        snapshot = new Snapshot(docs, df, avg);
+        Map<String, List<Posting>> frozen = new HashMap<>(postings.size());
+        postings.forEach((k, v) -> frozen.put(k, List.copyOf(v)));
+        snapshot = new Snapshot(ids, lens, Map.copyOf(frozen), Map.copyOf(df), (double) totalLen / n);
     }
 
     public List<Scored> search(String query, int limit) {
         Snapshot s = snapshot;
-        if (s.docs().isEmpty()) {
+        int n = s.ids().length;
+        if (n == 0 || limit <= 0) {
             return List.of();
         }
         Map<String, Integer> qtf = tokenize(query);
         expandSynonyms(query.toLowerCase(Locale.ROOT), qtf);
-        int n = s.docs().size();
-        List<Scored> result = new ArrayList<>();
-        for (Doc doc : s.docs()) {
-            double score = 0;
-            for (String term : qtf.keySet()) {
-                Integer dfi = s.df().get(term);
-                if (dfi == null) {
-                    continue;
-                }
-                int tf = doc.tf().getOrDefault(term, 0);
-                if (tf == 0) {
-                    continue;
-                }
-                double idf = Math.log(1 + (n - dfi + 0.5) / (dfi + 0.5));
-                double norm = tf * (K1 + 1) / (tf + K1 * (1 - B + B * doc.length() / s.avgLen()));
-                score += idf * norm;
+        double[] scores = new double[n];
+        boolean[] matched = new boolean[n];
+        for (String term : qtf.keySet()) {
+            Integer dfi = s.df().get(term);
+            if (dfi == null) {
+                continue;
             }
-            if (score > 0) {
-                result.add(new Scored(doc.id(), score));
+            List<Posting> pl = s.postings().get(term);
+            if (pl == null) {
+                continue;
+            }
+            double idf = Math.log(1 + (n - dfi + 0.5) / (dfi + 0.5));
+            for (Posting p : pl) {
+                int tf = p.tf();
+                double norm = tf * (K1 + 1) / (tf + K1 * (1 - B + B * s.lens()[p.doc()] / s.avgLen()));
+                scores[p.doc()] += idf * norm;
+                matched[p.doc()] = true;
             }
         }
-        result.sort((a, b) -> Double.compare(b.score(), a.score()));
-        return result.size() > limit ? result.subList(0, limit) : result;
+        List<Integer> hits = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            if (matched[i] && scores[i] > 0) {
+                hits.add(i);
+            }
+        }
+        // 分高优先；同分按文档插入顺序（与原全量扫描的稳定排序结果一致）
+        hits.sort((a, b) -> {
+            int c = Double.compare(scores[b], scores[a]);
+            return c != 0 ? c : Integer.compare(a, b);
+        });
+        int lim = Math.min(limit, hits.size());
+        List<Scored> out = new ArrayList<>(lim);
+        for (int k = 0; k < lim; k++) {
+            int doc = hits.get(k);
+            out.add(new Scored(s.ids()[doc], scores[doc]));
+        }
+        return out;
     }
 
     /** question 重复一次提升问题词权重；keywords/answer 参与召回。 */

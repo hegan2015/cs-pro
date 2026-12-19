@@ -49,7 +49,9 @@ if [ "$1" != "--no-build" ]; then
   ./mvnw package -DskipTests -q
 fi
 
-nohup "$JAVA_HOME/bin/java" -jar cs-gateway/target/cs-gateway.jar "${PROFILE_ARGS[@]}" > "$LOGF" 2>&1 &
+JAVA_OPTS="${JAVA_OPTS:--Xms256m -Xmx1g -XX:+UseG1GC -XX:MaxGCPauseMillis=200}"
+# shellcheck disable=SC2086
+nohup "$JAVA_HOME/bin/java" $JAVA_OPTS -jar cs-gateway/target/cs-gateway.jar "${PROFILE_ARGS[@]}" > "$LOGF" 2>&1 &
 pid=$!
 echo "$pid" > "$PIDF"
 echo "==> 启动 cs-gateway:$PORT (pid $pid)"

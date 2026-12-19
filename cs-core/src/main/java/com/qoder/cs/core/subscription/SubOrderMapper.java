@@ -25,8 +25,8 @@ public interface SubOrderMapper {
     @Select("SELECT * FROM cs_sub_order ORDER BY created_at DESC, id LIMIT #{size} OFFSET #{offset}")
     List<SubOrderDTO> page(@Param("offset") int offset, @Param("size") int size);
 
-    @Select("SELECT * FROM cs_sub_order WHERE status = 'PENDING' AND pp_order_id IS NOT NULL")
-    List<SubOrderDTO> selectPending();
+    @Select("SELECT * FROM cs_sub_order WHERE status = 'PENDING' AND pp_order_id IS NOT NULL ORDER BY created_at LIMIT #{limit}")
+    List<SubOrderDTO> selectPending(@Param("limit") int limit);
 
     @Update("UPDATE cs_sub_order SET pp_order_id = #{ppOrderId}, pp_payment_id = #{ppPaymentId} WHERE id = #{id}")
     int updatePpIds(@Param("id") String id, @Param("ppOrderId") String ppOrderId, @Param("ppPaymentId") String ppPaymentId);

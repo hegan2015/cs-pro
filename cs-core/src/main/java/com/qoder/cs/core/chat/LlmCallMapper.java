@@ -27,6 +27,12 @@ public interface LlmCallMapper {
     @Select("SELECT COUNT(*) FROM cs_llm_call WHERE session_id = #{sessionId} AND status IN ('FALLBACK','BUDGET','ABORTED')")
     long countDegradedBySession(@Param("sessionId") String sessionId);
 
+    @Select("<script>SELECT session_id AS session_id, COUNT(*) AS cnt FROM cs_llm_call " +
+            "WHERE status IN ('FALLBACK','BUDGET','ABORTED') AND session_id IN " +
+            "<foreach item='id' collection='ids' open='(' separator=',' close=')'>#{id}</foreach> " +
+            "GROUP BY session_id</script>")
+    List<java.util.Map<String, Object>> countDegradedBySessions(@Param("ids") List<String> ids);
+
     @Select("SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM cs_llm_call")
     long sumTokens();
 

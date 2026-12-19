@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS cs_session (
     created_at  BIGINT      NOT NULL,
     ended_at    BIGINT,
     KEY idx_session_user (user_id),
-    KEY idx_session_created (created_at)
+    KEY idx_session_created (created_at),
+    KEY idx_session_tenant_status_created (tenant_code, status, created_at)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 
 CREATE TABLE IF NOT EXISTS cs_message (
@@ -42,7 +43,8 @@ CREATE TABLE IF NOT EXISTS cs_message (
     latency_ms   BIGINT,
     tokens       BIGINT,
     created_at   BIGINT      NOT NULL,
-    KEY idx_message_session (session_id, created_at)
+    KEY idx_message_session (session_id, created_at),
+    KEY idx_message_created (created_at)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 
 CREATE TABLE IF NOT EXISTS cs_ticket (
@@ -130,7 +132,8 @@ CREATE TABLE IF NOT EXISTS cs_llm_call (
     status         VARCHAR(16) NOT NULL,
     error          VARCHAR(256),
     created_at     BIGINT      NOT NULL,
-    KEY idx_llm_call_created (created_at)
+    KEY idx_llm_call_created (created_at),
+    KEY idx_llm_call_session_status (session_id, status, created_at)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 
 CREATE TABLE IF NOT EXISTS stats_daily (
@@ -245,3 +248,14 @@ CREATE TABLE IF NOT EXISTS cs_proactive_event (
     created_at BIGINT      NOT NULL,
     KEY idx_proactive_tenant (tenant_id, created_at)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE IF NOT EXISTS cs_task_lock (
+    name       VARCHAR(64) PRIMARY KEY,
+    owner      VARCHAR(64) NOT NULL,
+    expire_at  BIGINT      NOT NULL
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+-- 性能增量（存量 MySQL 库须手动执行一次，CREATE TABLE IF NOT EXISTS 不会补索引）：
+--   ALTER TABLE cs_llm_call ADD INDEX idx_llm_call_session_status (session_id, status, created_at);
+--   ALTER TABLE cs_session  ADD INDEX idx_session_tenant_status_created (tenant_code, status, created_at);
+--   ALTER TABLE cs_message  ADD INDEX idx_message_created (created_at);

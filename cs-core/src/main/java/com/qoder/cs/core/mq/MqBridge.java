@@ -11,11 +11,14 @@ import org.apache.rocketmq.client.consumer.DefaultMQPushConsumer;
 import org.apache.rocketmq.client.consumer.listener.ConsumeConcurrentlyStatus;
 import org.apache.rocketmq.client.consumer.listener.MessageListenerConcurrently;
 import org.apache.rocketmq.client.producer.DefaultMQProducer;
+import org.apache.rocketmq.client.producer.SendCallback;
+import org.apache.rocketmq.client.producer.SendResult;
 import org.apache.rocketmq.common.consumer.ConsumeFromWhere;
 import org.apache.rocketmq.common.message.Message;
 import org.apache.rocketmq.common.message.MessageExt;
 import org.apache.rocketmq.remoting.protocol.heartbeat.MessageModel;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
@@ -133,18 +136,30 @@ public class MqBridge {
         return enabled && producer != null;
     }
 
-    /** 结果类事件（message/done）：本实例即时推送 + 跨实例广播。token/tool 流不广播。 */
+    /** 结果类事件（message/done）：本实例即时推送 + 跨实例异步广播（不阻塞请求线程）。 */
     public void broadcast(String sessionId, String event, Object data) {
         sse.send(sessionId, event, data);
-        if (producer == null) {
+        DefaultMQProducer p = producer;
+        if (p == null) {
             return;
         }
         try {
             String body = json.writeValueAsString(Map.of(
                     "origin", instanceId, "sessionId", sessionId, "event", event,
                     "data", json.writeValueAsString(data)));
-            producer.send(new Message(sseTopic, event, sessionId + "#" + event,
-                    body.getBytes(StandardCharsets.UTF_8)));
+            Message msg = new Message(sseTopic, event, sessionId + "#" + event,
+                    body.getBytes(StandardCharsets.UTF_8));
+            p.send(msg, new SendCallback() {
+                @Override
+                public void onSuccess(SendResult sendResult) {
+                    // 无需处理
+                }
+
+                @Override
+                public void onException(Throwable e) {
+                    log.debug("SSE 广播发送失败（本实例已即时推送，忽略）: {}", e.getMessage());
+                }
+            });
         } catch (Exception e) {
             log.debug("SSE 广播失败（本实例已即时推送，忽略）: {}", e.getMessage());
         }
@@ -163,26 +178,56 @@ public class MqBridge {
         }
     }
 
-    /** 审计落库：MQ 就绪走异步集群消费（token 进 pending 窗口），否则/失败直写。 */
+    /** 审计落库：MQ 就绪走异步集群消费（发送前先记 pending 窗口，失败回调直写兜底），否则直写。 */
     public void writeAudit(LlmCallDTO call, String tenantCode) {
-        if (producer == null) {
+        DefaultMQProducer p = producer;
+        if (p == null) {
             llmCalls.insert(call);
             return;
         }
-        try {
-            producer.send(new Message(auditTopic, String.valueOf(call.getStatus()), call.getId(),
-                    json.writeValueAsBytes(call)));
-            if ("OK".equals(call.getStatus()) && tenantCode != null) {
-                long tokens = nz(call.getPromptTokens()) + nz(call.getCompletionTokens());
-                if (tokens > 0) {
-                    pendingAudit.computeIfAbsent(tenantCode, k -> new ConcurrentLinkedDeque<>())
-                            .addLast(new long[]{tokens, System.currentTimeMillis()});
-                }
+        if ("OK".equals(call.getStatus()) && tenantCode != null) {
+            long tokens = nz(call.getPromptTokens()) + nz(call.getCompletionTokens());
+            if (tokens > 0) {
+                pendingAudit.computeIfAbsent(tenantCode, k -> new ConcurrentLinkedDeque<>())
+                        .addLast(new long[]{tokens, System.currentTimeMillis()});
             }
+        }
+        try {
+            Message msg = new Message(auditTopic, String.valueOf(call.getStatus()), call.getId(),
+                    json.writeValueAsBytes(call));
+            p.send(msg, new SendCallback() {
+                @Override
+                public void onSuccess(SendResult sendResult) {
+                    // 集群消费落库
+                }
+
+                @Override
+                public void onException(Throwable e) {
+                    log.warn("审计消息异步发送失败，直写兜底: {}", e.getMessage());
+                    try {
+                        llmCalls.insert(call);
+                    } catch (Exception ex) {
+                        log.error("审计直写兜底失败 id={}: {}", call.getId(), ex.getMessage());
+                    }
+                }
+            });
         } catch (Exception e) {
             log.warn("审计消息发送失败，直写兜底: {}", e.getMessage());
             llmCalls.insert(call);
         }
+    }
+
+    /** 周期清理过期的 pending token 窗口（无新请求时避免 map 残留）。 */
+    @Scheduled(fixedDelay = 60_000, initialDelay = 60_000)
+    public void purgePendingAudit() {
+        if (pendingAudit.isEmpty()) {
+            return;
+        }
+        long cutoff = System.currentTimeMillis() - PENDING_WINDOW_MS;
+        pendingAudit.entrySet().removeIf(en -> {
+            en.getValue().removeIf(e -> e[1] < cutoff);
+            return en.getValue().isEmpty();
+        });
     }
 
     private static long nz(Long v) {

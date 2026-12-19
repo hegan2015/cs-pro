@@ -9,6 +9,7 @@ import com.qoder.cs.core.mq.MqBridge;
 import com.qoder.cs.core.ticket.TicketMapper;
 import com.qoder.cs.llm.LlmClient;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.Map;
@@ -30,7 +31,38 @@ public class MetricsService {
     private final MqBridge mq;
     private final CsProperties props;
 
+    @Value("${cs.metrics.cache-ttl-ms:5000}")
+    private long cacheTtlMs;
+
+    private volatile String cachedText;
+    private volatile long cachedAt;
+
+    /** 抓取渲染短 TTL 缓存（双检锁）：高频 scrape 不放大为 10+ COUNT 全表扫描。 */
     public String render() {
+        long ttl = cacheTtlMs;
+        if (ttl > 0) {
+            String c = cachedText;
+            if (c != null && System.currentTimeMillis() - cachedAt < ttl) {
+                return c;
+            }
+        }
+        synchronized (this) {
+            if (ttl > 0) {
+                String c = cachedText;
+                if (c != null && System.currentTimeMillis() - cachedAt < ttl) {
+                    return c;
+                }
+            }
+            String fresh = build();
+            if (ttl > 0) {
+                cachedText = fresh;
+                cachedAt = System.currentTimeMillis();
+            }
+            return fresh;
+        }
+    }
+
+    private String build() {
         StringBuilder sb = new StringBuilder();
         gauge(sb, "cs_sessions_total", "会话总数", sessions.count(null, null, null));
         gauge(sb, "cs_sessions_active", "进行中会话数", sessions.count("ACTIVE", null, null));

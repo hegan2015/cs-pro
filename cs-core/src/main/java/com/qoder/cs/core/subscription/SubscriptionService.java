@@ -224,10 +224,15 @@ public class SubscriptionService {
     }
 
     public List<Map<String, Object>> allSubscriptions() {
+        List<SubscriptionDTO> subs = tenantMapper.selectAllSubscriptions();
+        Map<String, SubscriptionDTO> subByTenant = new LinkedHashMap<>();
+        for (SubscriptionDTO sub : subs) {
+            subByTenant.put(sub.getTenantId(), sub);
+        }
         List<Map<String, Object>> out = new ArrayList<>();
         long now = System.currentTimeMillis();
         for (TenantDTO t : tenantMapper.selectAll()) {
-            out.add(subscriptionRow(t, now));
+            out.add(subscriptionRow(t, subByTenant.get(t.getId()), now));
         }
         return out;
     }
@@ -235,9 +240,20 @@ public class SubscriptionService {
     public Map<String, Object> querySubscriptions(int page, int size) {
         int limit = Math.min(size, 100);
         long now = System.currentTimeMillis();
+        List<TenantDTO> tenants = tenantMapper.page((page - 1) * limit, limit);
+        Map<String, SubscriptionDTO> subByTenant = new LinkedHashMap<>();
+        if (!tenants.isEmpty()) {
+            List<String> ids = new ArrayList<>();
+            for (TenantDTO t : tenants) {
+                ids.add(t.getId());
+            }
+            for (SubscriptionDTO sub : tenantMapper.selectSubscriptionsByTenantIds(ids)) {
+                subByTenant.put(sub.getTenantId(), sub);
+            }
+        }
         List<Map<String, Object>> rows = new ArrayList<>();
-        for (TenantDTO t : tenantMapper.page((page - 1) * limit, limit)) {
-            rows.add(subscriptionRow(t, now));
+        for (TenantDTO t : tenants) {
+            rows.add(subscriptionRow(t, subByTenant.get(t.getId()), now));
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("total", tenantMapper.countAll());
@@ -245,8 +261,7 @@ public class SubscriptionService {
         return out;
     }
 
-    private Map<String, Object> subscriptionRow(TenantDTO t, long now) {
-        SubscriptionDTO sub = tenantMapper.selectSubscription(t.getId());
+    private Map<String, Object> subscriptionRow(TenantDTO t, SubscriptionDTO sub, long now) {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("tenant", t);
         row.put("subscription", sub);

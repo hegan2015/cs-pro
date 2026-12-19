@@ -6,6 +6,62 @@
 
 > 状态说明：v1.2.0 已交付验证（48/48 单测 + 86/86 REST 冒烟 × 双实例 + 17/17 LLM 评测集 + F 批 live 26 项 + 浏览器实测）。本版新增：**商用底座**（Docker 共享中间件与保险系统公用 / H2⇄MySQL 双模持久层 + 迁移工具 / RocketMQ 事件总线可降级 / 多实例跨实例 SSE）与**六特性批**（LLM 治理：分级 max-tokens·备用路由·promptVersion·注入防护·PII 打码 / 租户并发配额 429 / RAG 改写·TopK 缓存·滚动摘要 / 坏例队列·KB 版本化回滚·引用解决率 / 图片多模态·多语言·主动服务轮询 / 开放 API 凭证·会话凭证·套餐账单·管理审计·Prometheus metrics·健康页·CI）。**默认 Docker MySQL**（2026-11-18 用户拍板「h2改为mysql，docker里的」）：`./run.sh` 直连共享栈 MySQL；`CS_DB_MODE=h2` 保留零依赖形态。管理端全列表真分页（{total,list}+page/size）+ 审计/坏例/开放凭证/账单页签。DeepSeek 真实联调通过。LLM Key 存仓库外 `~/.config/cs-pro/llm.properties`；无 Key 时自动按**降级模式**运行（FAQ 直答 + 工单/统计/查询全闭环可用）。本文档与 DESIGN 同步维护。
 
+## 性能优化历程（时间线）
+
+> 按时间倒序记录版本演进与性能优化历程（条目对应 git 提交记录 + 当前工作区专项）；所有优化保持 LLM 降级/熔断、幂等、租户准入与数据一致性语义不变，新增阈值/缓存/并发度均可配置。
+
+### 2026-12-19 · 全栈性能优化专项（C-01 ~ C-15 全部落地，工作区未提交）
+
+- **诊断与方案**：梳理对话主链路（LLM 调用/工具/检索/SSE）、治理查询、MQ 与定时任务热点，形成《三系统性能优化方案》C-01 ~ C-15 清单并分批实施。
+- **第一批（快赢）**
+  - **C-02 检索批量/并行/规范化缓存**：BM25 与向量检索改并行（有界 `vectorPool`，CallerRuns 兜底）；命中后一次 `IN` 批量取 KB 条目；缓存 key 规范化为 `normalizeKey(query)+limit`，命中率显著提升。
+  - **C-04 热路径索引**：在 `cs_llm_call(session_id,status,created_at)`、`cs_session(tenant_code,status,created_at)`、`cs_message(created_at)` 建复合索引（H2 与 `db/schema-mysql.sql` 双份同步）。
+  - **C-06 MQ 异步化**：结果 SSE 跨实例广播与 LLM 审计落库改为 `send` 异步回调（失败直写兜底）；审计发送前先记 pending 窗口，不阻塞请求线程。
+  - **C-07 prompt 预算**：KB 片段限长 + 总字符预算（`promptMaxChars` 可配），控制 token 成本、时延与超上下文风险。
+  - **C-11 工具池有界化**：多工具并行池由无界队列改为有界 `ThreadPoolExecutor`（8/32 线程、64 队列、CallerRuns 兜底），消除上游慢时 OOM 风险。
+  - **C-12 定时任务多实例治理**：新增 `TaskLease`（库表租约锁）约束 Proactive/Stats/订阅回查；订阅回查改 `LIMIT` 批量；Stats overview 10s 缓存、Metrics 抓取 5s 缓存（可配 0 关闭）。
+- **第二批（批量/算法）**
+  - **C-03 BM25 倒排索引**：由全量线性扫描改为倒排 postings（term → doc/tf），查询只扫命中词文档集。
+  - **C-05 号段缓存**：`IdGenerator` 每次向库申请一段（默认 100），进程内递增分配；H2/MySQL 双实现，重启/崩溃只产生空洞不重号。
+  - **C-08 SSE 合批**：流式 token 经 `TokenBatcher` 按 30ms 窗口合批发送（`CS_SSE_BATCH_MS` 可配），大幅减少高频序列化与 send 调用。
+  - **C-09 N+1 批量化**：坏例查询分页化；最近对话改窗口函数 `recentDialogBySessions` 一次取回；KB 引用成熟度聚合、KB 批量 `selectByIds`、租户列表分页化。
+- **第三批（结构性/低危）**
+  - **C-01 LLM 并发模型**：对话异步池参数化（`cs.chat.async-core/max/queue/timeout-ms`，默认 16/64/200/120s）；受本机 OpenJDK 18.0.2 无虚拟线程 API 约束，采用可配线程池而非虚拟线程（升级 JDK 21+ 后可平滑切换）。
+  - **C-10 缓存/内存回收**：`searchCache` 改为按 TTL 过期 + 最旧淘汰（上限 512），避免满容全清抖动；`pendingAudit` 定时清理过期 token 窗口。
+  - **C-13 指标缓存**：`MetricsService` 抓取渲染加 5s TTL 双检锁缓存，高频 scrape 不再反复执行 10+ 全表 COUNT。
+  - **C-14 SSE/复用**：`SseHub` 支持同会话多 emitter（多标签页）并按完成/超时/异常清理；`ChatService`/`SseHub` 复用 Spring 注入的 `ObjectMapper`。
+  - **C-15 JVM 参数**：`run.sh` 默认 `JAVA_OPTS="-Xms256m -Xmx1g -XX:+UseG1GC -XX:MaxGCPauseMillis=200"`，可用环境变量覆盖。
+- **验证**：8 个测试类 55 项单测全绿。
+
+### 2026-11-25 · 检索链路文档校准
+
+- `504722e` DESIGN §3.3 补全 BM25 + 向量搜索链路，并按实现修正边界说明（作为后续 C-02/C-03 检索优化的基线）。
+
+### 2026-11-21 · 设计文档体系补全（LLM 决策 / 工具选择 / 场景矩阵）
+
+- `c2893d7` ARCHITECTURE §6.4–6.6：补 LLM 调用决策（四道闸 / 1~4 次调用）+ 工具选择机制（菜单/description 技巧/三道兜底）+ LLM 职责全景（7 类职责与边界）。
+- `026d5d2` DETAILED-DESIGN §13：LLM 应用场景实现定位（8 场景 → 类.方法:行号矩阵 + 公共底座 + 记忆抓手）。
+
+### 2026-11-20 · 三件套文档 + ride-pro 工单对接
+
+- `4d8b27d` 文档套补齐：需求/架构/详细设计三件套 + DESIGN §3.2.1 工具选择机制 + PII 打码口径按代码修正。
+- `990691f` **ride-pro 工单对接**：Open API 收单/回查（`/api/open/tickets` 分页与详情含备注时间线）+ 管理端工单页签（source 筛选/来源徽标/订单深链）+ 坐席端 ride 上下文；状态机 `OPEN→PROCESSING→RESOLVED→CLOSED`（CAS + 7 天自动关闭）不变。
+
+### 2026-11-18 · v1.2.0 商用底座 + 六特性批
+
+- `50c9b86` 新增 COLLABORATION.md。
+- `f43edf1` **v1.2.0 商用底座 + 六特性批**：
+  - 商用底座：Docker 共享中间件、H2⇄MySQL 双模持久层 + 迁移工具、RocketMQ 事件总线可降级、多实例跨实例 SSE。
+  - 六特性批：LLM 治理（分级 max-tokens·备用路由·promptVersion·注入防护·PII 打码）、租户并发配额 429、RAG 改写·TopK 缓存·滚动摘要、坏例队列·KB 版本化回滚·引用解决率、图片多模态·多语言·主动服务轮询、开放 API 凭证·会话凭证·套餐账单·管理审计·Prometheus metrics·健康页·CI。
+  - 验证：48/48 单测 + 86/86 REST 冒烟 × 双实例 + 17/17 LLM 评测集 + F 批 live 26 项 + 五页面浏览器实测。
+- `a5c0c4e` 管理端全列表分页补齐 + 默认库切 Docker MySQL + 向量混合检索（Qdrant 6333 + 本地 ONNX embedding 8100，不可达自动降级纯 BM25）。
+
+### 2026-11-17 · v0.3 设计定稿 → v1.0.0 交付
+
+- `28663fa` **v0.3 智能客服系统**：设计定稿 + 实现快照（知识库 RAG、Function Calling 只读工具、工单、订阅准入骨架）。
+- `25e01a2` **v1.0.0**：DeepSeek 真实联调通过 + 全量验证 + 文档对齐（无 Key 自动降级 FAQ 直答模式）。
+- `77b2e5a` web no-cache：静态页面禁缓存，避免更新后浏览器旧资源不一致。
+
 ## 1. 目标与硬约束
 
 | 目标 | 说明 |

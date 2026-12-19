@@ -39,6 +39,10 @@ public interface TenantMapper {
     @Select("SELECT * FROM cs_subscription")
     List<SubscriptionDTO> selectAllSubscriptions();
 
+    @Select("<script>SELECT * FROM cs_subscription WHERE tenant_id IN " +
+            "<foreach item='id' collection='ids' open='(' separator=',' close=')'>#{id}</foreach></script>")
+    List<SubscriptionDTO> selectSubscriptionsByTenantIds(@Param("ids") List<String> ids);
+
     @Update("INSERT INTO cs_subscription(tenant_id, plan_name, plan_code, days, status, start_at, expire_at, source, updated_at) " +
             "VALUES(#{tenantId}, #{planName}, #{planCode}, #{days}, #{status}, #{startAt}, #{expireAt}, #{source}, #{updatedAt}) " +
             "ON DUPLICATE KEY UPDATE plan_name = VALUES(plan_name), plan_code = VALUES(plan_code), days = VALUES(days), status = VALUES(status), " +

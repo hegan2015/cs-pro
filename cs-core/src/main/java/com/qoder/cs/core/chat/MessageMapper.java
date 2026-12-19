@@ -22,6 +22,14 @@ public interface MessageMapper {
     @Select("SELECT * FROM cs_message WHERE session_id = #{sessionId} AND role IN ('USER','BOT') ORDER BY created_at DESC, id DESC LIMIT #{limit}")
     List<MessageDTO> recentDialog(@Param("sessionId") String sessionId, @Param("limit") int limit);
 
+    /** 批量版最近对话：每个会话各取最近 limit 条（新→旧），窗口函数一次取回，替代逐会话查询。 */
+    @Select("<script>SELECT * FROM (SELECT m.*, " +
+            "ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.created_at DESC, m.id DESC) AS rn " +
+            "FROM cs_message m WHERE m.session_id IN " +
+            "<foreach item='id' collection='ids' open='(' separator=',' close=')'>#{id}</foreach> " +
+            "AND m.role IN ('USER','BOT')) t WHERE t.rn &lt;= #{limit} ORDER BY t.session_id, t.rn</script>")
+    List<MessageDTO> recentDialogBySessions(@Param("ids") List<String> ids, @Param("limit") int limit);
+
     @Select("SELECT COUNT(*) FROM cs_message WHERE session_id = #{sessionId} AND role = 'USER' AND created_at >= #{dayStart}")
     int countUserToday(@Param("sessionId") String sessionId, @Param("dayStart") long dayStart);
 

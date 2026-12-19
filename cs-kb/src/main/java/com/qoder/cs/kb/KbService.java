@@ -24,6 +24,20 @@ public class KbService {
     private final com.qoder.cs.kb.vector.VectorIndex vector;
     private final Bm25Index index = new Bm25Index();
 
+    /** 向量检索旁路线程池：与内存 BM25 并行执行，墙钟时间取两者较慢者 */
+    private final java.util.concurrent.ExecutorService vectorPool = new java.util.concurrent.ThreadPoolExecutor(
+            4, 8, 60L, java.util.concurrent.TimeUnit.SECONDS,
+            new java.util.concurrent.ArrayBlockingQueue<>(32), r -> {
+                Thread t = new Thread(r, "cs-kb-vector");
+                t.setDaemon(true);
+                return t;
+            }, new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+
+    @jakarta.annotation.PreDestroy
+    public void shutdownVectorPool() {
+        vectorPool.shutdownNow();
+    }
+
     @org.springframework.beans.factory.annotation.Value("${cs.vector.rrf-k:60}")
     private int rrfK;
 
@@ -59,38 +73,58 @@ public class KbService {
     }
 
     public List<Hit> search(String query, int limit) {
-        String key = query + "|" + limit;
+        String key = normalizeKey(query) + "|" + limit;
         long now = System.currentTimeMillis();
         CachedHits cached = searchCache.get(key);
         if (cached != null && now - cached.at() < cacheTtlMs) {
             return cached.hits();
         }
         int fetch = Math.max(limit * 3, 10);
+        // 向量检索（HTTP 服务）与内存 BM25 并行：先提交向量任务，再本地跑 BM25
+        java.util.concurrent.Future<List<com.qoder.cs.kb.vector.VectorIndex.VectorHit>> vecFuture =
+                vectorPool.submit(() -> vector.search(query, fetch));
         List<Bm25Index.Scored> bm25 = index.search(query, fetch);
-        List<com.qoder.cs.kb.vector.VectorIndex.VectorHit> vec = vector.search(query, fetch);
-        List<Hit> hits = new ArrayList<>();
+        List<com.qoder.cs.kb.vector.VectorIndex.VectorHit> vec;
+        try {
+            vec = vecFuture.get();
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            vecFuture.cancel(true);
+            vec = List.of();
+        } catch (Exception e) {
+            vec = List.of();
+        }
+        Map<String, Double> bmScores = new LinkedHashMap<>();
+        Map<String, Double> vecScores = new LinkedHashMap<>();
+        List<String> ids;
         if (vec.isEmpty()) {
-            for (Bm25Index.Scored s : bm25.subList(0, Math.min(limit, bm25.size()))) {
-                KbEntryDTO e = kbMapper.selectById(s.id());
-                if (e != null && Boolean.TRUE.equals(e.getEnabled())) {
-                    hits.add(new Hit(e, s.score()));
-                }
+            ids = new ArrayList<>(Math.min(limit, bm25.size()));
+            for (int i = 0; i < Math.min(limit, bm25.size()); i++) {
+                Bm25Index.Scored s = bm25.get(i);
+                ids.add(s.id());
+                bmScores.put(s.id(), s.score());
             }
         } else {
-            Map<String, Double> bmScores = new LinkedHashMap<>();
-            Map<String, Double> vecScores = new LinkedHashMap<>();
-            List<String> bmIds = new ArrayList<>();
-            List<String> vecIds = new ArrayList<>();
+            List<String> bmIds = new ArrayList<>(bm25.size());
             for (Bm25Index.Scored s : bm25) {
                 bmIds.add(s.id());
                 bmScores.put(s.id(), s.score());
             }
+            List<String> vecIds = new ArrayList<>(vec.size());
             for (var v : vec) {
                 vecIds.add(v.kbId());
                 vecScores.put(v.kbId(), v.score());
             }
-            for (String id : com.qoder.cs.kb.vector.VectorIndex.rrfFuse(bmIds, vecIds, rrfK, limit)) {
-                KbEntryDTO e = kbMapper.selectById(id);
+            ids = com.qoder.cs.kb.vector.VectorIndex.rrfFuse(bmIds, vecIds, rrfK, limit);
+        }
+        List<Hit> hits = new ArrayList<>(ids.size());
+        if (!ids.isEmpty()) {
+            Map<String, KbEntryDTO> byId = new LinkedHashMap<>();
+            for (KbEntryDTO e : kbMapper.selectByIds(ids)) {
+                byId.put(e.getId(), e);
+            }
+            for (String id : ids) {
+                KbEntryDTO e = byId.get(id);
                 if (e != null && Boolean.TRUE.equals(e.getEnabled())) {
                     hits.add(new Hit(e, bmScores.getOrDefault(id, 0.0), vecScores.getOrDefault(id, 0.0)));
                 }
@@ -98,11 +132,38 @@ public class KbService {
         }
         if (cacheTtlMs > 0) {
             if (searchCache.size() >= CACHE_MAX) {
-                searchCache.clear();
+                evictCache(now);
             }
             searchCache.put(key, new CachedHits(hits, now));
         }
         return hits;
+    }
+
+    /** 缓存键规范化：小写 + 去首尾空白 + 折叠空白，规避大小写/空白导致的假未命中。 */
+    private static String normalizeKey(String query) {
+        if (query == null) {
+            return "";
+        }
+        return query.trim().toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", " ");
+    }
+
+    /** 满额淘汰：先清过期，仍满则逐个淘汰最久未使用的条目（不再整表清空）。 */
+    private void evictCache(long now) {
+        searchCache.entrySet().removeIf(e -> now - e.getValue().at() >= cacheTtlMs);
+        while (searchCache.size() >= CACHE_MAX) {
+            String oldestKey = null;
+            long oldestAt = Long.MAX_VALUE;
+            for (Map.Entry<String, CachedHits> e : searchCache.entrySet()) {
+                if (e.getValue().at() < oldestAt) {
+                    oldestAt = e.getValue().at();
+                    oldestKey = e.getKey();
+                }
+            }
+            if (oldestKey == null) {
+                break;
+            }
+            searchCache.remove(oldestKey);
+        }
     }
 
     /** 管理端全量重建向量索引（失败抛出，BM25 不受影响）。 */
@@ -257,11 +318,37 @@ public class KbService {
      */
     public List<Map<String, Object>> citationStats() {
         long cutoff = System.currentTimeMillis() - 7L * 86_400_000L;
+        List<KbEntryDTO> all = kbMapper.selectAll();
+        Map<String, long[]> counts = new java.util.HashMap<>();
+        for (Map<String, Object> row : kbMapper.citedRefsMatured(cutoff)) {
+            Object refsObj = getIgnoreCase(row, "kb_refs");
+            if (refsObj == null) {
+                continue;
+            }
+            Object resObj = getIgnoreCase(row, "resolved");
+            boolean resolved = resObj instanceof Number n && n.longValue() > 0;
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (String part : String.valueOf(refsObj).split(",")) {
+                String id = part.trim();
+                if (id.isEmpty() || !seen.add(id)) {
+                    continue;
+                }
+                long[] c = counts.computeIfAbsent(id, k -> new long[2]);
+                c[0]++;
+                if (resolved) {
+                    c[1]++;
+                }
+            }
+        }
         List<Map<String, Object>> out = new ArrayList<>();
-        for (KbEntryDTO e : kbMapper.selectAll()) {
-            long matured = kbMapper.countCitedMatured(e.getId(), cutoff);
-            long resolved = kbMapper.countCitedResolved(e.getId(), cutoff);
-            kbMapper.updateResolvedCount(e.getId(), resolved);
+        for (KbEntryDTO e : all) {
+            long[] c = counts.getOrDefault(e.getId(), new long[2]);
+            long matured = c[0];
+            long resolved = c[1];
+            long prev = e.getCitedResolvedCount() == null ? 0 : e.getCitedResolvedCount();
+            if (prev != resolved) {
+                kbMapper.updateResolvedCount(e.getId(), resolved);
+            }
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("id", e.getId());
             row.put("question", e.getQuestion());
@@ -272,6 +359,15 @@ public class KbService {
             out.add(row);
         }
         return out;
+    }
+
+    private static Object getIgnoreCase(Map<String, Object> row, String key) {
+        for (Map.Entry<String, Object> e : row.entrySet()) {
+            if (e.getKey().equalsIgnoreCase(key)) {
+                return e.getValue();
+            }
+        }
+        return null;
     }
 
     public synchronized void delete(String id) {

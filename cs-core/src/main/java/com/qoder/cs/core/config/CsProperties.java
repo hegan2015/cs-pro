@@ -78,6 +78,10 @@ public class CsProperties {
         /** FAQ 直答的向量 cosine 最低分阈值（int8 bge-small-zh 实测：同主题改写 0.66~0.81，跨主题 ≤0.50） */
         private double vectorDirectThreshold = 0.65;
         private int ragTopK = 3;
+        /** 注入 prompt 的单条 KB 答案最大字符数（直答仍返回全文） */
+        private int answerMaxChars = 500;
+        /** 注入 prompt 的 KB 参考总字符预算 */
+        private int promptMaxChars = 1500;
     }
 
     @Data
@@ -90,6 +94,16 @@ public class CsProperties {
         private int maxHistoryChars = 6000;
         /** 每租户 LLM 并发上限（0=不限）；超限立即 429，不排队 */
         private int tenantConcurrency = 2;
+        /** SSE token 合批窗口（毫秒，0=逐 token 直发）；首 token 与结束前强制 flush */
+        private int sseBatchMs = 30;
+        /** MVC 异步 LLM 请求线程池：核心线程数 */
+        private int asyncCore = 16;
+        /** MVC 异步 LLM 请求线程池：最大线程数 */
+        private int asyncMax = 64;
+        /** MVC 异步 LLM 请求线程池：等待队列长度 */
+        private int asyncQueue = 200;
+        /** MVC 异步超时（毫秒） */
+        private long asyncTimeoutMs = 120_000;
     }
 
     @Data
