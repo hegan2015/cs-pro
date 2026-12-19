@@ -7,6 +7,7 @@ import org.springframework.stereotype.Service;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Locale;
 import java.util.Map;
@@ -72,7 +73,7 @@ public class UploadService {
                 throw BizException.param("非法附件地址: " + u);
             }
         }
-        return String.join(",", java.util.Arrays.stream(urls).map(String::trim).toList());
+        return String.join(",", Arrays.stream(urls).map(String::trim).toList());
     }
 
     /** 读取本地文件转 data URL；文件缺失返回 null（历史附件被清理时对话不中断） */

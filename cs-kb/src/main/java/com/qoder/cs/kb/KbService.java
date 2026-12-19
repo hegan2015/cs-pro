@@ -4,14 +4,27 @@ import com.qoder.cs.facade.dto.KbEntryDTO;
 import com.qoder.cs.facade.dto.KbRevisionDTO;
 import com.qoder.cs.facade.request.KbUpsertRequest;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Service
@@ -25,42 +38,42 @@ public class KbService {
     private final Bm25Index index = new Bm25Index();
 
     /** 向量检索旁路线程池：与内存 BM25 并行执行，墙钟时间取两者较慢者 */
-    private final java.util.concurrent.ExecutorService vectorPool = new java.util.concurrent.ThreadPoolExecutor(
-            4, 8, 60L, java.util.concurrent.TimeUnit.SECONDS,
-            new java.util.concurrent.ArrayBlockingQueue<>(32), r -> {
+    private final ExecutorService vectorPool = new ThreadPoolExecutor(
+            4, 8, 60L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(32), r -> {
                 Thread t = new Thread(r, "cs-kb-vector");
                 t.setDaemon(true);
                 return t;
-            }, new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+            }, new ThreadPoolExecutor.CallerRunsPolicy());
 
-    @jakarta.annotation.PreDestroy
+    @PreDestroy
     public void shutdownVectorPool() {
         vectorPool.shutdownNow();
     }
 
-    @org.springframework.beans.factory.annotation.Value("${cs.vector.rrf-k:60}")
+    @Value("${cs.vector.rrf-k:60}")
     private int rrfK;
 
     /** 精排开关与低置信阈值：关闭时保持 RRF/BM25 原顺序（一键回滚） */
-    @org.springframework.beans.factory.annotation.Value("${cs.kb.rerank-enabled:true}")
+    @Value("${cs.kb.rerank-enabled:true}")
     private boolean rerankEnabled;
 
-    @org.springframework.beans.factory.annotation.Value("${cs.kb.low-confidence-threshold:0.32}")
+    @Value("${cs.kb.low-confidence-threshold:0.32}")
     private double lowConfidenceThreshold;
 
-    @org.springframework.beans.factory.annotation.Value("${cs.kb.direct-threshold:1.0}")
+    @Value("${cs.kb.direct-threshold:1.0}")
     private double directThreshold;
 
-    @org.springframework.beans.factory.annotation.Value("${cs.kb.vector-direct-threshold:0.65}")
+    @Value("${cs.kb.vector-direct-threshold:0.65}")
     private double vectorDirectThreshold;
 
-    @org.springframework.beans.factory.annotation.Value("${cs.kb.expand-queries:true}")
+    @Value("${cs.kb.expand-queries:true}")
     private boolean expandQueries;
 
     /** TopK 结果短 TTL 缓存：高频重复问题免重复检索；KB 任何变更（rebuildIndex）即失效 */
-    @org.springframework.beans.factory.annotation.Value("${cs.kb.cache-ttl-ms:30000}")
+    @Value("${cs.kb.cache-ttl-ms:30000}")
     private long cacheTtlMs;
-    private final Map<String, CachedHits> searchCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, CachedHits> searchCache = new ConcurrentHashMap<>();
     private static final int CACHE_MAX = 512;
 
     private record CachedHits(List<Hit> hits, long at) {
@@ -101,7 +114,7 @@ public class KbService {
         }
         int fetch = Math.max(limit * 3, 10);
         // 向量检索（HTTP 服务）与内存 BM25 并行：先提交向量任务，再本地跑 BM25
-        java.util.concurrent.Future<List<com.qoder.cs.kb.vector.VectorIndex.VectorHit>> vecFuture =
+        Future<List<com.qoder.cs.kb.vector.VectorIndex.VectorHit>> vecFuture =
                 vectorPool.submit(() -> vector.search(query, fetch));
         List<Bm25Index.Scored> bm25 = index.search(query, fetch);
         List<com.qoder.cs.kb.vector.VectorIndex.VectorHit> vec;
@@ -173,7 +186,7 @@ public class KbService {
             scored.add(new Hit(h.entry(), h.score(), h.vectorScore(), rr));
         }
         if (rerankEnabled) {
-            scored.sort(java.util.Comparator.comparingDouble(Hit::rerankScore).reversed());
+            scored.sort(Comparator.comparingDouble(Hit::rerankScore).reversed());
         }
         return scored;
     }
@@ -256,7 +269,7 @@ public class KbService {
         if (query == null) {
             return "";
         }
-        return query.trim().toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", " ");
+        return query.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
     }
 
     /** 满额淘汰：先清过期，仍满则逐个淘汰最久未使用的条目（不再整表清空）。 */
@@ -416,7 +429,7 @@ public class KbService {
 
     /** BOT 回答引用了哪些条目就计哪些（去重） */
     public void recordCited(List<Hit> hits) {
-        java.util.Set<String> seen = new java.util.HashSet<>();
+        Set<String> seen = new HashSet<>();
         for (Hit h : hits) {
             if (seen.add(h.entry().getId())) {
                 kbMapper.incrementCited(h.entry().getId());
@@ -431,7 +444,7 @@ public class KbService {
     public List<Map<String, Object>> citationStats() {
         long cutoff = System.currentTimeMillis() - 7L * 86_400_000L;
         List<KbEntryDTO> all = kbMapper.selectAll();
-        Map<String, long[]> counts = new java.util.HashMap<>();
+        Map<String, long[]> counts = new HashMap<>();
         for (Map<String, Object> row : kbMapper.citedRefsMatured(cutoff)) {
             Object refsObj = getIgnoreCase(row, "kb_refs");
             if (refsObj == null) {
@@ -439,7 +452,7 @@ public class KbService {
             }
             Object resObj = getIgnoreCase(row, "resolved");
             boolean resolved = resObj instanceof Number n && n.longValue() > 0;
-            java.util.Set<String> seen = new java.util.HashSet<>();
+            Set<String> seen = new HashSet<>();
             for (String part : String.valueOf(refsObj).split(",")) {
                 String id = part.trim();
                 if (id.isEmpty() || !seen.add(id)) {

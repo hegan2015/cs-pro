@@ -4,6 +4,7 @@ import com.qoder.cs.facade.dto.LlmCallDTO;
 import org.apache.ibatis.annotations.*;
 
 import java.util.List;
+import java.util.Map;
 
 @Mapper
 public interface LlmCallMapper {
@@ -31,7 +32,7 @@ public interface LlmCallMapper {
             "WHERE status IN ('FALLBACK','BUDGET','ABORTED') AND session_id IN " +
             "<foreach item='id' collection='ids' open='(' separator=',' close=')'>#{id}</foreach> " +
             "GROUP BY session_id</script>")
-    List<java.util.Map<String, Object>> countDegradedBySessions(@Param("ids") List<String> ids);
+    List<Map<String, Object>> countDegradedBySessions(@Param("ids") List<String> ids);
 
     @Select("SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM cs_llm_call")
     long sumTokens();

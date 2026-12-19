@@ -10,6 +10,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.security.SecureRandom;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * 开放 API 凭证：admin 为租户生成/吊销 X-Open-Key，租户凭此自助查询本租户数据，
@@ -48,13 +50,13 @@ public class OpenKeyService {
         log.info("开放凭证吊销 key={}", apiKey);
     }
 
-    public java.util.Map<String, Object> query(String tenantCode, int page, int size) {
+    public Map<String, Object> query(String tenantCode, int page, int size) {
         String tenantId = null;
         if (tenantCode != null && !tenantCode.isBlank()) {
             tenantId = subscriptions.requireTenant(tenantCode).getId();
         }
         int limit = Math.min(size, 100);
-        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        Map<String, Object> out = new LinkedHashMap<>();
         out.put("total", keys.count(tenantId));
         out.put("list", keys.page(tenantId, (page - 1) * limit, limit));
         return out;

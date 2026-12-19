@@ -5,8 +5,10 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.web.servlet.config.annotation.AsyncSupportConfigurer;
+import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
+import java.nio.file.Path;
 import java.util.concurrent.ThreadPoolExecutor;
 
 /**
@@ -33,9 +35,9 @@ public class CsAsyncConfig implements WebMvcConfigurer {
     private long asyncTimeoutMs;
 
     @Override
-    public void addResourceHandlers(org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry registry) {
+    public void addResourceHandlers(ResourceHandlerRegistry registry) {
         registry.addResourceHandler("/uploads/**")
-                .addResourceLocations("file:" + java.nio.file.Path.of(uploadsDir).toAbsolutePath().normalize() + "/");
+                .addResourceLocations("file:" + Path.of(uploadsDir).toAbsolutePath().normalize() + "/");
     }
 
     @Bean

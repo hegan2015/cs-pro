@@ -16,6 +16,9 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
@@ -34,11 +37,11 @@ public class LlmClient {
             .build();
 
     /** 熔断按端点分键：某供应商抖动不拖垮其他供应商/模型 */
-    private final Map<String, Breaker> breakers = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Breaker> breakers = new ConcurrentHashMap<>();
 
     private static final class Breaker {
-        final java.util.concurrent.atomic.AtomicInteger fails =
-                new java.util.concurrent.atomic.AtomicInteger();
+        final AtomicInteger fails =
+                new AtomicInteger();
         volatile long openUntil;
     }
 
@@ -107,7 +110,7 @@ public class LlmClient {
     /** 各端点熔断状态快照（metrics 用）：fails=连续失败计数，open=是否熔断中。 */
     public Map<String, Map<String, Object>> breakerStates() {
         long now = System.currentTimeMillis();
-        Map<String, Map<String, Object>> out = new java.util.LinkedHashMap<>();
+        Map<String, Map<String, Object>> out = new LinkedHashMap<>();
         breakers.forEach((k, br) -> out.put(k, Map.of(
                 "fails", br.fails.get(), "open", now < br.openUntil, "openUntil", br.openUntil)));
         return out;
@@ -159,7 +162,7 @@ public class LlmClient {
             // 熔断打开：直接拒绝（half-open 由 openUntil 到期后的下一次真实调用承担）
             throw new LlmException("LLM 熔断中，暂走知识库降级").markCircuit();
         }
-        java.util.concurrent.atomic.AtomicBoolean emitted = new java.util.concurrent.atomic.AtomicBoolean();
+        AtomicBoolean emitted = new AtomicBoolean();
         Consumer<String> sink = onToken == null ? null : piece -> {
             emitted.set(true);
             onToken.accept(piece);

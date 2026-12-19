@@ -15,7 +15,9 @@ import org.springframework.stereotype.Service;
 import java.time.YearMonth;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 月度账单：聚合租户账期内 OK 状态 LLM 调用 token，按套餐千 token 单价向上取整计费（分）。
@@ -83,14 +85,14 @@ public class InvoiceService {
         return invoices.listAll();
     }
 
-    public java.util.Map<String, Object> query(String tenantCode, String period, int page, int size) {
+    public Map<String, Object> query(String tenantCode, String period, int page, int size) {
         String tenantId = null;
         if (tenantCode != null && !tenantCode.isBlank()) {
             tenantId = subscriptions.requireTenant(tenantCode).getId();
         }
         String p = period == null || period.isBlank() ? null : parsePeriod(period).format(PERIOD);
         int limit = Math.min(size, 100);
-        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        Map<String, Object> out = new LinkedHashMap<>();
         out.put("total", invoices.count(tenantId, p));
         out.put("list", invoices.page(tenantId, p, (page - 1) * limit, limit));
         return out;

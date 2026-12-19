@@ -18,9 +18,11 @@ import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 
 /** 用户端 API：会话/消息/SSE/评分/工单/FAQ 检索。 */
 @RestController
@@ -60,7 +62,7 @@ public class ApiController {
 
     /** LLM 同步应答可能长达数十秒：走 MVC 异步（专用线程池），不占用 Tomcat 请求线程。 */
     @PostMapping("/sessions/{id}/messages")
-    public java.util.concurrent.Callable<Result<MessageDTO>> sendMessage(
+    public Callable<Result<MessageDTO>> sendMessage(
             @PathVariable String id, @RequestBody Map<String, String> body,
             @RequestHeader(value = "X-Session-Token", required = false) String token) {
         return () -> {
@@ -141,7 +143,7 @@ public class ApiController {
     @GetMapping("/kb/search")
     public Result<List<Map<String, Object>>> kbSearch(@RequestParam String q,
                                                       @RequestParam(defaultValue = "3") int limit) {
-        List<Map<String, Object>> out = new java.util.ArrayList<>();
+        List<Map<String, Object>> out = new ArrayList<>();
         for (KbService.Hit h : kb.search(q, Math.min(limit, 10))) {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("entry", h.entry());

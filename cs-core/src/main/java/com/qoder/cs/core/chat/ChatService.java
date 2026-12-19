@@ -1,5 +1,7 @@
 package com.qoder.cs.core.chat;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.qoder.cs.common.exception.BizException;
 import com.qoder.cs.core.biz.ToolService;
 import com.qoder.cs.core.config.CsProperties;
@@ -23,6 +25,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+import java.security.SecureRandom;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -30,16 +33,20 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /**
  * 对话编排：人工接管排队 → 订阅门槛（服务端强制）→ 日预算护栏 → FAQ 直答 / LLM+工具循环 → SSE 推送。
@@ -53,7 +60,7 @@ import java.util.concurrent.TimeUnit;
 public class ChatService {
 
     private static final Set<String> ROLES = Set.of("PASSENGER", "DRIVER", "MERCHANT");
-    private static final java.security.SecureRandom TOKEN_RANDOM = new java.security.SecureRandom();
+    private static final SecureRandom TOKEN_RANDOM = new SecureRandom();
     private static final long TOOL_TIMEOUT_MS = 10_000;
     private static final int TRACE_PER_CALL_MAX = 400;
     private static final int TRACE_TOTAL_MAX = 1500;
@@ -72,7 +79,7 @@ public class ChatService {
     private final CsProperties props;
     private final com.qoder.cs.common.id.IdGenerator ids;
     private final com.qoder.cs.core.biz.UploadService uploads;
-    private final com.fasterxml.jackson.databind.ObjectMapper json;
+    private final ObjectMapper json;
     private final MemoryService memory;
     private final AnswerCache answerCache;
 
@@ -343,19 +350,19 @@ public class ChatService {
 
     // ---- 租户 LLM 并发配额（信号量，tryAcquire 不阻塞） ----
 
-    private final Map<String, java.util.concurrent.Semaphore> tenantSlots =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Semaphore> tenantSlots =
+            new ConcurrentHashMap<>();
 
     public boolean acquireTenantSlot(String tenantCode) {
         int n = props.getChat().getTenantConcurrency();
         if (n <= 0) {
             return true;
         }
-        return tenantSlots.computeIfAbsent(tenantCode, k -> new java.util.concurrent.Semaphore(n)).tryAcquire();
+        return tenantSlots.computeIfAbsent(tenantCode, k -> new Semaphore(n)).tryAcquire();
     }
 
     public void releaseTenantSlot(String tenantCode) {
-        java.util.concurrent.Semaphore s = tenantSlots.get(tenantCode);
+        Semaphore s = tenantSlots.get(tenantCode);
         if (s != null) {
             s.release();
         }
@@ -689,8 +696,8 @@ public class ChatService {
             return draftJson;
         }
         try {
-            com.fasterxml.jackson.databind.node.ObjectNode node =
-                    (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(draftJson);
+            ObjectNode node =
+                    (ObjectNode) json.readTree(draftJson);
             node.put("attachments", attachments);
             return json.writeValueAsString(node);
         } catch (Exception e) {
@@ -793,7 +800,7 @@ public class ChatService {
         if (attachments != null || content == null || !QueryRewriter.isSimpleQuestion(content)) {
             return null;
         }
-        String norm = content.trim().toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", " ");
+        String norm = content.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
         return session.getTenantCode() + "|" + session.getUserRole() + "|" + promptVersion + "|" + norm;
     }
 
@@ -1146,12 +1153,12 @@ public class ChatService {
 
     // ---- 输出侧 PII 打码（仅 LLM 生成内容；先身份证再银行卡再手机号，避免位数重叠误匹配） ----
 
-    private static final java.util.regex.Pattern ID_CARD =
-            java.util.regex.Pattern.compile("(?<!\\d)\\d{17}[\\dXx](?!\\d)");
-    private static final java.util.regex.Pattern BANK_CARD =
-            java.util.regex.Pattern.compile("(?<!\\d)\\d{16,19}(?!\\d)");
-    private static final java.util.regex.Pattern PHONE =
-            java.util.regex.Pattern.compile("(?<!\\d)1[3-9]\\d{9}(?!\\d)");
+    private static final Pattern ID_CARD =
+            Pattern.compile("(?<!\\d)\\d{17}[\\dXx](?!\\d)");
+    private static final Pattern BANK_CARD =
+            Pattern.compile("(?<!\\d)\\d{16,19}(?!\\d)");
+    private static final Pattern PHONE =
+            Pattern.compile("(?<!\\d)1[3-9]\\d{9}(?!\\d)");
 
     public static String maskPii(String text) {
         if (text == null) {

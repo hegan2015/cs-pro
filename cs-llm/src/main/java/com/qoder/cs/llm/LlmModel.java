@@ -4,6 +4,7 @@ import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -31,7 +32,7 @@ public final class LlmModel {
 
         /** 用户多模态消息：文本 + 图片（data URL 或公网 URL） */
         public static ChatMessage userMultimodal(String text, List<String> imageUrls) {
-            List<Map<String, Object>> parts = new java.util.ArrayList<>();
+            List<Map<String, Object>> parts = new ArrayList<>();
             if (text != null && !text.isBlank()) {
                 parts.add(Map.of("type", "text", "text", text));
             }

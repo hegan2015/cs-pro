@@ -14,17 +14,19 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Set;
 
 /** 管理端点鉴权：X-Admin-Token。cs.admin.token 支持逗号分隔多值（轮换期新旧令牌并存）。 */
 @Component
 @Order(2)
 public class AdminAuthFilter extends OncePerRequestFilter {
 
-    private final java.util.Set<String> tokens;
+    private final Set<String> tokens;
     private final ObjectMapper json = new ObjectMapper();
 
     public AdminAuthFilter(@Value("${cs.admin.token:cs-admin}") String token) {
-        this.tokens = new java.util.HashSet<>();
+        this.tokens = new HashSet<>();
         for (String t : token.split(",")) {
             if (!t.isBlank()) {
                 this.tokens.add(t.trim());

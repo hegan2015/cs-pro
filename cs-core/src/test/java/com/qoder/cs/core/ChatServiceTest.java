@@ -14,7 +14,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 
+import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -144,15 +147,15 @@ class ChatServiceTest {
 
     @Test
     void intentDerivedFromToolTrace() {
-        assertEquals("订单", ChatService.deriveIntent(java.util.List.of("list_ride_orders"), "你好"));
-        assertEquals("提现", ChatService.deriveIntent(java.util.List.of("query_withdraws"), "你好"));
-        assertEquals("支付", ChatService.deriveIntent(java.util.List.of("query_wallet"), "你好"));
-        assertEquals("计价", ChatService.deriveIntent(java.util.List.of("pricing_rules"), "你好"));
+        assertEquals("订单", ChatService.deriveIntent(List.of("list_ride_orders"), "你好"));
+        assertEquals("提现", ChatService.deriveIntent(List.of("query_withdraws"), "你好"));
+        assertEquals("支付", ChatService.deriveIntent(List.of("query_wallet"), "你好"));
+        assertEquals("计价", ChatService.deriveIntent(List.of("pricing_rules"), "你好"));
         // 首个可映射工具优先；仅工单/无工具回退关键词
         assertEquals("订单", ChatService.deriveIntent(
-                java.util.List.of("query_ride_order", "query_wallet"), "你好"));
-        assertEquals("退款", ChatService.deriveIntent(java.util.List.of("create_ticket"), "我要退款"));
-        assertEquals("其他", ChatService.deriveIntent(java.util.List.of(), "你好"));
+                List.of("query_ride_order", "query_wallet"), "你好"));
+        assertEquals("退款", ChatService.deriveIntent(List.of("create_ticket"), "我要退款"));
+        assertEquals("其他", ChatService.deriveIntent(List.of(), "你好"));
     }
 
     @Test
@@ -179,7 +182,7 @@ class ChatServiceTest {
         assertEquals("那退款呢 打车怎么计价", ChatService.rewriteQuery("那退款呢", "打车怎么计价"));
         assertEquals("你好", ChatService.rewriteQuery("你好", "你好"));
 
-        java.util.List<com.qoder.cs.facade.dto.MessageDTO> older = new java.util.ArrayList<>();
+        List<com.qoder.cs.facade.dto.MessageDTO> older = new ArrayList<>();
         for (int i = 3; i >= 1; i--) { // 新→旧
             com.qoder.cs.facade.dto.MessageDTO u = new com.qoder.cs.facade.dto.MessageDTO();
             u.setRole("USER");
@@ -196,7 +199,7 @@ class ChatServiceTest {
         assertTrue(summary.contains("客服: 回答3"));
         assertFalse(summary.contains("补充说明"));
         assertTrue(summary.length() <= 700);
-        assertEquals("", ChatService.summarizeOlder(java.util.List.of()));
+        assertEquals("", ChatService.summarizeOlder(List.of()));
     }
 
     @Test
@@ -224,7 +227,7 @@ class ChatServiceTest {
     @Autowired
     com.qoder.cs.core.proactive.ProactiveService proactive;
 
-    private static final byte[] TINY_PNG = java.util.Base64.getDecoder().decode(
+    private static final byte[] TINY_PNG = Base64.getDecoder().decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
 
     @Test
@@ -260,7 +263,7 @@ class ChatServiceTest {
 
     @Test
     void multimodalPartsStructure() {
-        var m = com.qoder.cs.llm.LlmModel.ChatMessage.userMultimodal("看图", java.util.List.of("data:image/png;base64,xx"));
+        var m = com.qoder.cs.llm.LlmModel.ChatMessage.userMultimodal("看图", List.of("data:image/png;base64,xx"));
         assertTrue(m.hasImages());
         assertEquals(2, m.getContentParts().size());
         assertEquals("text", m.getContentParts().get(0).get("type"));
@@ -334,12 +337,12 @@ class ChatServiceTest {
         SessionDTO s = chat.createSession(req);
         chat.sendMessage(s.getId(), "打车怎么计价？"); // 无 LLM Key → FALLBACK 降级
         @SuppressWarnings("unchecked")
-        var badItems = (java.util.List<java.util.Map<String, Object>>) chat.badcases(1, 50).get("list");
+        var badItems = (List<Map<String, Object>>) chat.badcases(1, 50).get("list");
         var item = badItems.stream()
                 .filter(b -> s.getId().equals(((SessionDTO) b.get("session")).getId()))
                 .findFirst().orElseThrow();
         @SuppressWarnings("unchecked")
-        java.util.List<String> reasons = (java.util.List<String>) item.get("reasons");
+        List<String> reasons = (List<String>) item.get("reasons");
         assertTrue(reasons.stream().anyMatch(r -> r.startsWith("智能助手降级")));
         assertEquals("打车怎么计价？", item.get("lastUser"));
     }

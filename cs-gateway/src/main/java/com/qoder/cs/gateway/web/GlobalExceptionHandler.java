@@ -4,9 +4,11 @@ import com.qoder.cs.common.exception.BizException;
 import com.qoder.cs.common.result.Result;
 import com.qoder.cs.common.result.ResultCode;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.task.TaskRejectedException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.async.AsyncRequestTimeoutException;
 
 @Slf4j
 @RestControllerAdvice
@@ -32,8 +34,8 @@ public class GlobalExceptionHandler {
     }
 
     /** LLM 专用线程池满 / 异步应答超时：快速失败，不拖垮容器线程。 */
-    @ExceptionHandler({org.springframework.core.task.TaskRejectedException.class,
-            org.springframework.web.context.request.async.AsyncRequestTimeoutException.class})
+    @ExceptionHandler({TaskRejectedException.class,
+            AsyncRequestTimeoutException.class})
     public ResponseEntity<Result<Void>> overloaded(Exception e) {
         log.warn("LLM 请求池满或应答超时: {}", e.getMessage());
         return ResponseEntity.status(503).body(Result.fail(ResultCode.SYSTEM_ERROR, "系统繁忙，请稍后重试"));

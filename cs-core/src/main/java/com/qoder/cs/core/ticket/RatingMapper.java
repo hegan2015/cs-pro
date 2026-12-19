@@ -3,6 +3,9 @@ package com.qoder.cs.core.ticket;
 import com.qoder.cs.facade.dto.RatingDTO;
 import org.apache.ibatis.annotations.*;
 
+import java.util.List;
+import java.util.Map;
+
 @Mapper
 public interface RatingMapper {
 
@@ -30,13 +33,13 @@ public interface RatingMapper {
 
     @Select("<script>SELECT * FROM cs_rating WHERE target_type = #{targetType} AND target_id IN " +
             "<foreach item='id' collection='ids' open='(' separator=',' close=')'>#{id}</foreach></script>")
-    java.util.List<RatingDTO> selectByTargets(@Param("targetType") String targetType,
-                                              @Param("ids") java.util.List<String> ids);
+    List<RatingDTO> selectByTargets(@Param("targetType") String targetType,
+                                              @Param("ids") List<String> ids);
 
     @Select("<script>SELECT m.session_id AS session_id, COUNT(*) AS cnt FROM cs_rating r " +
             "JOIN cs_message m ON r.target_id = m.id " +
             "WHERE r.target_type = 'MESSAGE' AND r.score &lt;= 2 AND m.session_id IN " +
             "<foreach item='id' collection='ids' open='(' separator=',' close=')'>#{id}</foreach> " +
             "GROUP BY m.session_id</script>")
-    java.util.List<java.util.Map<String, Object>> lowMessageCountBySessions(@Param("ids") java.util.List<String> ids);
+    List<Map<String, Object>> lowMessageCountBySessions(@Param("ids") List<String> ids);
 }
